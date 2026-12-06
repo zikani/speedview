@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -9,6 +10,7 @@ from speedview.update.updater import (
     ReleaseValidationError,
     SignatureVerificationError,
     UntrustedOriginError,
+    UnsafeAssetPathError,
     UpdateChecker,
     UpdateInstallError,
     _extract_archive_extension,
@@ -35,7 +37,7 @@ class TestUpdaterCoveragePaths(unittest.TestCase):
         self.assertEqual(str(_safe_parse_version(None)), "0.0.0")
         self.assertEqual(_extract_archive_extension("SpeedView.TAR.GZ"), ".tar.gz")
         self.assertEqual(_extract_archive_extension("SpeedView.zip"), ".zip")
-        with self.assertRaises(Exception):
+        with self.assertRaises(UnsafeAssetPathError):
             _extract_archive_extension("payload.rar")
 
     def test_url_validation_rejects_credentials_control_characters_and_untrusted_hosts(self):
@@ -185,7 +187,7 @@ class TestUpdaterCoveragePaths(unittest.TestCase):
         self.assertTrue(was_extracted)
         self.assertTrue(os.path.isfile(os.path.join(extracted_dir, "SpeedView")))
         self.assertTrue(os.path.isdir(staged_root))
-        self.checker._cleanup_staging()
+        shutil.rmtree(staged_root, ignore_errors=True)
 
     def test_safe_zip_extraction_and_missing_archive(self):
         root = self.temp_dir.name
