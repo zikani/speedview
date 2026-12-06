@@ -1,0 +1,245 @@
+# SpeedView — Security Audit & Prioritized Remediation Plan
+
+**Repository:** `zikani/speedview`  
+**Audited ref:** `main`  
+**Audited commit:** `799eba2d71ef33ccf20132fa7479fe6d82f2c52a`  
+**Application version declared:** `1.0.9`  
+**Prepared:** 2026-12-06
+
+## Scope and confidence
+
+This is a source-level review of the repository tree, Python application modules, updater, installer, packaging specifications, release workflow, and existing tests. It is not a claim that the application was executed on all supported operating systems. Findings are classified as:
+
+- **Confirmed:** directly visible defect or unsafe behavior in the inspected implementation.
+- **Conditional risk:** depends on deployment configuration, attacker-controlled release metadata, permissions, or platform behavior.
+- **Needs runtime validation:** credible concern requiring a platform reproduction before assigning exploitability or final severity.
+
+No application code was changed as part of this audit. This plan is committed on a separate branch to avoid modifying `main`.
+
+## Executive assessment
+
+The most urgent issue is the virtual-display bootstrap in `main.py`: when activated in a headless environment, it starts x11vnc with `-nopw` and no explicit loopback-only bind. This can expose an unauthenticated interactive desktop on port 5900. The repository's `scripts/dev_server.sh` also deliberately starts the same no-password VNC service and publishes a websockify endpoint. This must be treated as a deployment security boundary, not as harmless UI plumbing.
+
+The updater also trusts release metadata too much. In particular, `download_update()` uses the remote release asset name as a filesystem path. A malicious absolute or parent-relative asset name can escape the temporary staging directory and overwrite a file writable by the current user. Update packages are extracted and installed without verifying the SHA-256 manifests produced by the release workflow or an authenticated signature.
+
+Other major product-correctness issues include inaccurate per-application traffic attribution, throughput calculations based on an assumed timer interval, silent fallback from a selected adapter to aggregate traffic, weak configuration validation, and incomplete updater rollback behavior.
+
+## Findings register
+
+| ID | Severity | Status | File(s) | Finding |
+|---|---|---|---|---|
+| SV-001 | High, conditional exposure | Confirmed unsafe configuration | `main.py`; `scripts/dev_server.sh` | Starts x11vnc with `-nopw`; no explicit localhost bind. A reachable VNC endpoint permits unauthenticated desktop interaction. |
+| SV-002 | High | Confirmed path handling defect | `speedview/update/updater.py` | Remote release asset name is joined directly to the staging directory. Absolute paths and `..` components are not rejected. |
+| SV-003 | High | Confirmed missing protection | `speedview/update/updater.py`; `.github/workflows/release.yml` | Release checksums are generated but the updater does not verify the downloaded artifact against an authenticated checksum/signature before extraction and installation. |
+| SV-004 | High | Confirmed missing limits | `speedview/update/updater.py` | ZIP extraction and download have no explicit byte, entry-count, per-file, or compression-ratio quotas. |
+| SV-005 | Medium–High | Conditional risk | `speedview/ui/settings_dialog.py`; `speedview/models/settings.py`; `speedview/update/updater.py` | Custom update URL and release-provided download URL are not restricted to trusted HTTPS origins. |
+| SV-006 | High reliability / local tampering | Confirmed | `speedview/models/settings.py` | Settings loader uses `hasattr()` and `setattr()` on arbitrary JSON keys, allowing values to shadow methods and internal attributes. |
+| SV-007 | Medium | Needs platform reproduction | `speedview/config/windows.py`; `speedview/installer/gui_installer.py`; `speedview/utils/win_error_handler.py` | Paths and arguments are interpolated into PowerShell and batch scripts. Quoting alone is not a safe serialization strategy. |
+| SV-008 | Medium | Confirmed | `speedview/controllers/speed_controller.py` | Throughput divides byte deltas by configured interval instead of measured elapsed time. Timer delays skew reported Mbps. |
+| SV-009 | Medium | Confirmed | `speedview/controllers/speed_controller.py` | Missing selected interface silently falls back to aggregate counters, so the displayed adapter and measured traffic can disagree. |
+| SV-010 | Medium | Confirmed | `speedview/controllers/network_controller.py` | Connection worker resets `updating` only at normal function exit. An unexpected exception can leave checks permanently disabled. |
+| SV-011 | Low–Medium | Confirmed semantic mismatch | `speedview/controllers/network_controller.py`; README | Displayed latency is TCP connection setup time to DNS port 53, not ICMP ping. Label and measurement semantics must agree. |
+| SV-012 | Medium | Confirmed | `speedview/controllers/network_controller.py`; `speedview/ui/main_window.py` | Upload endpoint failure can return a normal completion tuple with upload speed 0, presenting a partial test as successful. |
+| SV-013 | High product correctness | Confirmed | `speedview/models/data_usage.py` | Per-app traffic is not measured per process. Aggregate interface deltas are divided among processes in proportion to active socket counts. This is an estimate, not actual per-app usage. |
+| SV-014 | Medium | Confirmed | `speedview/update/updater.py` | Update replacement merges files into the existing install, does not remove stale files, lacks a complete rollback, and proceeds after bounded process-wait loops without proving the old process exited. |
+| SV-015 | Medium | Confirmed | `speedview/installer/gui_installer.py` | Windows installer stop logic kills every process named `SpeedView.exe`, not just the instance under the chosen install directory. |
+| SV-016 | Medium | Confirmed | `speedview/ui/main_window.py`; `speedview/models/settings.py` | `close_to_tray` is persisted and exposed in Settings but the main-window close handler always switches to Float/tray; the setting is not honored. |
+| SV-017 | Medium | Confirmed lifecycle gap | `speedview/ui/main_window.py`; controllers; `speedview/models/data_usage.py` | Shutdown stops selected timers but does not coordinate/join background workers or explicitly close the SQLite tracker. |
+| SV-018 | Medium | Confirmed test gap | `tests/test_speed_controller.py`; `tests/test_main_window.py`; `tests/test_settings.py` | SpeedController test module is empty; main-window tests are smoke tests; most coverage is concentrated in one large integration-test file. |
+| SV-019 | Low–Medium | Confirmed repository hygiene | `index.html`; `vite.config.ts`; `public/assets/aistudio/*`; repository tree | Web/Vite scaffold is incomplete: index references `src/main.tsx`, but the inspected tree has no `src/` or `package.json`. There are also duplicated/unused UI assets and legacy helpers. |
+| SV-020 | Medium | Confirmed CI hardening gap | `.github/workflows/ci.yml`; `.github/workflows/release.yml`; `requirements.txt` | CI has no lint/security/dependency audit or coverage gate; dependency constraints are lower bounds only; release workflow grants contents-write permission at workflow scope. |
+
+## Detailed remediation plan
+
+### P0 — Close the exposed remote desktop path
+
+**Files:** `main.py`, `scripts/dev_server.sh`, `.env.example`, README deployment instructions.
+
+1. Remove automatic Xvfb/x11vnc/websockify startup from the normal desktop application entry point.
+2. Keep remote desktop support only in an explicitly invoked development launcher, never as a side effect of running the desktop application.
+3. If remote preview is a required development feature:
+   - require an explicit opt-in flag;
+   - require authenticated access at the platform ingress;
+   - bind x11vnc to loopback (for example, x11vnc's localhost-only mode);
+   - bind websockify to loopback unless a separately authenticated reverse proxy is in front;
+   - do not use `-nopw` on a network-reachable listener;
+   - document which ports are exposed and how access is protected.
+4. Remove the assumption that the presence of `PORT` authorizes a remote desktop service.
+
+**Acceptance tests:** default `main.py` startup must never launch x11vnc or websockify; a headless startup test with `PORT` set must not open port 5900; development remote mode must fail closed when authentication/bind configuration is absent.
+
+### P0 — Harden updater path handling and artifact trust
+
+**Files:** `speedview/update/updater.py`, `speedview/config/config.py`, `speedview/models/settings.py`, `speedview/ui/settings_dialog.py`, `.github/workflows/release.yml`.
+
+1. Never use a remote asset name as a path. Generate a local fixed filename from a validated platform/extension or accept only a basename matching a strict allowlist.
+2. Reject absolute paths, separators, drive prefixes, `.`, `..`, NULs, and unexpected extensions.
+3. Resolve the destination path and assert it remains beneath the staging root before opening it.
+4. Allow only HTTPS downloads from an explicit trusted host allowlist. Revalidate the final URL after redirects; reject redirects to untrusted hosts and non-HTTPS schemes.
+5. Validate the release JSON shape, tag, asset name, asset URL, and platform match before enabling installation.
+6. Add artifact signing. Generate SHA-256 manifests in CI, sign the manifest with a trusted release identity, and verify the signature and artifact digest before extraction. Do not trust an unsigned checksum downloaded from the same untrusted endpoint.
+7. Add bounded download and extraction quotas: maximum compressed bytes, total uncompressed bytes, individual file size, number of entries, and compression ratio. Reject encrypted, duplicate, or unsupported archive entries.
+8. On any failure, remove the staging directory and report a typed error. Never leave partial downloads silently behind.
+
+**Acceptance tests:** malicious asset names (absolute path, `../`, Windows drive path, slash/backslash, empty name); redirect to untrusted host; HTTP URL; altered checksum; missing signature; ZIP traversal; ZIP bomb; excessive entry count; truncated archive; disk-write failure.
+
+### P0/P1 — Make installation transactional
+
+**Files:** `speedview/update/updater.py`, `speedview/installer/gui_installer.py`, `installer/windows/speedview.iss`.
+
+1. Stage the complete new application beside the target installation.
+2. Verify required entrypoints and expected bundle layout before touching the current install.
+3. Wait for the old process to exit. If the wait deadline expires, abort; do not copy over an active installation.
+4. Create a backup of the current install or use a platform-appropriate atomic directory swap.
+5. Replace the complete bundle rather than merging indefinitely with `dirs_exist_ok=True`; remove obsolete files safely.
+6. Check every copy/rename result and exit code. Do not delete staging data or restart if replacement failed.
+7. On failure, restore the backup and preserve a diagnostic log.
+8. Avoid generated batch/shell commands where direct APIs are available. If scripts remain, use robust argument serialization and test paths with spaces and shell metacharacters.
+9. Restrict installer uninstall targets: require an application marker/manifest, canonicalize the path, reject filesystem roots and home/profile roots, and show the exact directory before deletion.
+10. Stop only the process whose executable path belongs to the selected installation, not all processes sharing the executable name.
+
+**Acceptance tests:** process still running after wait timeout; locked executable/DLL; copy failure halfway; missing executable in payload; stale-file removal; rollback; paths containing spaces and special characters; unrelated SpeedView instance must remain running.
+
+### P1 — Fix configuration safety and persistence
+
+**Files:** `speedview/models/settings.py`, `speedview/ui/settings_dialog.py`, `speedview/config/config.py`.
+
+1. Define a schema/allowlist for persisted keys. Never call `setattr` for arbitrary JSON keys.
+2. Validate the top-level JSON object type and each field's type, range, enum, and URL scheme.
+3. Reject or reset malformed values before the UI reads them.
+4. Add settings-version migrations instead of silently loading older structures into the current object.
+5. Save atomically: write a same-directory temporary file, flush/fsync, then replace the target.
+6. Keep retry waits off the GUI thread or use short bounded retries.
+7. Define and document one canonical configuration path; remove or clearly separate duplicate path constants.
+8. Make Restore Defaults semantics explicit: either persist immediately and apply OS startup changes, or clearly require Save Settings.
+
+**Acceptance tests:** `save`, `load`, `__dict__`, unknown keys, wrong JSON root type, wrong types, NaN/infinity, negative thresholds, invalid units, malformed update URLs, truncated JSON, read-only config directory, interrupted write, migration from prior settings version.
+
+### P1 — Correct network measurement and interface semantics
+
+**Files:** `speedview/controllers/speed_controller.py`, `speedview/controllers/network_controller.py`, `speedview/models/settings.py`, `speedview/ui/main_window.py`.
+
+1. Use monotonic timestamps for each counter sample and divide deltas by actual elapsed time.
+2. Treat the first sample and counter reset as baseline-only events; never emit a false spike after interface change or counter rollback.
+3. Distinguish aggregate mode from a selected adapter. If the selected adapter is missing, expose an unavailable state instead of silently using aggregate counters.
+4. Reset speed baselines when the selected adapter changes or disappears.
+5. Protect connection-check state with a lock and put cleanup in `finally`; retain the worker handle or use a managed worker abstraction.
+6. Ensure worker exceptions are reported through structured signals/logging rather than console prints.
+7. Rename TCP port-53 latency to TCP connect latency, or implement a real ICMP measurement with an explicit fallback label.
+8. Return separate download/upload test statuses. An upload failure must be displayed as partial/failed, not as a successful zero upload.
+9. Add explicit timeouts/cancellation for the speedtest-cli fallback and all network workers.
+10. Resolve the active interface using route/default-gateway evidence where possible, not only adapter name heuristics.
+
+**Acceptance tests:** delayed timer intervals; interface switch; adapter removed during sampling; zero counters; counter reset; no active adapter; TCP port 53 blocked while internet works; upload endpoint failure; stalled endpoint; repeated test request; worker cancellation.
+
+### P1 — Stop claiming estimated process allocation is real per-app usage
+
+**File:** `speedview/models/data_usage.py`; UI in `speedview/ui/data_usage_dialog.py`; README.
+
+The current algorithm enumerates active sockets, counts sockets per process name, then distributes aggregate interface byte deltas according to those weights. It does not measure bytes sent/received by each process. A process with many idle sockets can be assigned traffic it did not generate, and traffic from processes without visible sockets is misattributed.
+
+Choose one of two honest product directions:
+
+- **Accurate per-process accounting:** implement OS-specific accounting (Windows ETW/per-process network counters, Linux eBPF/netlink or supported accounting facilities, macOS process/network telemetry) behind a common provider interface. Clearly report permission and platform limitations.
+- **Estimated allocation:** retain the current approximation but label it as estimated, expose the attribution method, and do not market it as real per-app usage.
+
+Also set restrictive permissions on the SQLite database and its WAL/SHM files where supported, add schema migrations and a user confirmation before RESET.
+
+**Acceptance tests:** idle process with many sockets; background system traffic; inaccessible process metadata; process exits between enumeration and accounting; no visible sockets; multi-instance database contention; database permission checks; reset confirmation.
+
+### P1 — Correct application lifecycle and single-instance behavior
+
+**Files:** `speedview/ui/main_window.py`, `speedview/controllers/speed_controller.py`, `speedview/controllers/network_controller.py`, `speedview/models/data_usage.py`, `speedview/config/windows.py`.
+
+1. Add explicit stop/cancel methods to controllers.
+2. Stop timers, cancel active requests, and wait for workers with bounded deadlines during shutdown.
+3. Close `DataUsageTracker` explicitly.
+4. Keep worker objects alive and prevent callbacks into destroyed Qt objects.
+5. Implement a real cross-platform single-instance lock. On Windows, retain the mutex handle for the application's lifetime; on Linux/macOS use a local lock/socket with safe stale-lock recovery.
+6. Honor `close_to_tray` consistently, or remove the setting if closing to Float/tray is intentionally unconditional.
+7. Check system tray availability and provide a visible recovery/exit path when no tray host exists.
+
+**Acceptance tests:** close during connection check; close during download/upload; close while update download is active; second instance launch; tray unavailable; repeated open/close of dialogs; no orphaned threads or SQLite lock errors.
+
+### P2 — Installer, startup registration and platform integration
+
+**Files:** `speedview/config/windows.py`, `speedview/installer/gui_installer.py`, `speedview/utils/win_error_handler.py`, `speedview/utils/shortcut_handler.py`.
+
+1. Replace PowerShell string interpolation with COM/Win32 APIs or safely encoded arguments.
+2. Replace batch-file path interpolation with direct APIs where possible.
+3. Validate macOS plist values using a real plist serializer.
+4. Escape Linux desktop-entry values according to the desktop-entry specification.
+5. Remove obsolete shortcut code that points to `NetworkSpeedMeter.exe`, or migrate all shortcut operations to one implementation.
+6. Make startup registration changes transactional with settings persistence.
+7. Verify uninstall registry cleanup and avoid deleting unrelated registry keys or directories.
+8. Add platform tests for install, upgrade, uninstall, shortcut creation, autostart, and failure recovery.
+
+### P2 — Test coverage, CI and supply-chain hygiene
+
+**Files:** `tests/*`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `requirements.txt`.
+
+1. Populate the empty `tests/test_speed_controller.py`.
+2. Add focused test modules:
+   - `test_network_controller.py`
+   - `test_updater_security.py`
+   - `test_updater_installation.py`
+   - `test_data_usage.py`
+   - `test_settings_validation.py`
+   - `test_installer_safety.py`
+   - `test_application_lifecycle.py`
+3. Split the 800+ line `tests/test_settings.py` integration suite into feature-specific files.
+4. Test against mocked network endpoints; ordinary CI must not depend on public speed-test servers.
+5. Add linting (Ruff), coverage reporting and a minimum coverage gate for core logic.
+6. Add dependency vulnerability scanning (for example, pip-audit) and static checks (for example, Bandit).
+7. Pin GitHub Actions to full commit SHAs and grant `contents: write` only to the release-publishing job.
+8. Add a macOS PR test job, or explicitly document that macOS is only build-tested on release.
+9. Separate runtime dependencies from build-only dependencies; add a reproducible dependency lock/constraints strategy and periodically review pinned versions.
+10. Add release artifact smoke tests and verify the published checksum/signature before publishing the release.
+
+### P2 — Remove incomplete or duplicated project scaffolding
+
+**Files:** `index.html`, `vite.config.ts`, `public/assets/aistudio/svg_templates_3a90248b.py`, `speedview/ui/resources/icons.py`, `speedview/utils/network_utils.py`, `speedview/utils/shortcut_handler.py`.
+
+1. Decide whether a web UI is an active product target.
+2. If yes, add the missing `package.json`, source tree, lockfile, build/test workflow, and documented deployment boundary.
+3. If no, remove the incomplete Vite entrypoints and unused assets.
+4. Remove empty modules or implement/document their intended public API.
+5. Keep one canonical SVG template source and one shortcut implementation.
+
+## Recommended implementation order
+
+| Order | Work item | Primary files | Exit condition |
+|---|---|---|---|
+| 1 | Disable unauthenticated VNC startup | `main.py`, `scripts/dev_server.sh` | Default app cannot expose VNC/noVNC |
+| 2 | Fix update asset path traversal | `speedview/update/updater.py` | Malicious filenames cannot write outside staging |
+| 3 | Add signed artifact verification and quotas | updater + release workflow | Unverified/oversized packages are rejected |
+| 4 | Make updater replacement transactional | updater + installer | Failed update preserves/restores working install |
+| 5 | Harden settings schema and atomic writes | settings + settings dialog | Malformed config cannot shadow methods or crash UI |
+| 6 | Correct speed sampling and interface fallback | both controllers | Measurements use real elapsed time and explicit adapter state |
+| 7 | Correct data usage semantics | data usage model + dialog + README | Per-app numbers are accurate or clearly labelled estimates |
+| 8 | Fix worker shutdown and single-instance handling | main window + controllers + OS integration | No orphan workers, duplicate instances or unclosed DB |
+| 9 | Harden installer and startup integration | installer + windows utilities | Safe path handling and scoped process termination |
+| 10 | Expand tests and CI security gates | tests + workflows + requirements | Regression suite covers all P0/P1 fixes |
+
+## Definition of done
+
+A remediation is not complete merely because the application launches. Before a hardened release:
+
+- P0 issues are fixed and have regression tests.
+- No update can be downloaded/extracted/installed without origin, integrity, and archive validation.
+- Update replacement is recoverable after interruption or file-lock failure.
+- Selected-interface throughput is never silently replaced with aggregate throughput.
+- Per-app usage is either genuinely measured or explicitly marked estimated.
+- Application shutdown leaves no active workers, open database handles, or orphan remote-display processes.
+- Windows, Linux and macOS packaging paths have smoke tests.
+- CI runs static checks, dependency scanning and focused regression tests.
+- README, feature claims and release checklist accurately describe implemented behavior.
+
+## Audit limitations
+
+- No live exploit was attempted against a deployed SpeedView instance.
+- The VNC exposure depends on headless startup conditions and network reachability.
+- Windows shell/script concerns require a Windows reproduction before being promoted to confirmed command execution vulnerabilities.
+- No Windows/macOS runtime session or real network adapter matrix was available during this source review.
+- Existing tests were inspected as source; this audit does not claim that CI or the complete test suite was executed during the review.
+
