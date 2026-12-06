@@ -30,6 +30,54 @@ The current implementation already has:
 
 The current Data Usage attribution algorithm distributes aggregate interface byte deltas among processes based on active socket counts. It is an estimate, not true per-process byte accounting. This limitation must be visible in the UI and must not be hidden by the new controls.
 
+## Windows-native integration requirement (applies to both controls)
+
+The Firewall and bandwidth controls must integrate with Windows through documented Windows management interfaces rather than treating PowerShell scripts as the primary implementation/API.
+
+### Provider architecture
+
+- Add a narrow Windows provider layer beneath the existing services. UI code continues to call `FirewallService` and `BandwidthLimitService`; it must not call COM, WMI/CIM, PowerShell, netsh, or Win32 APIs directly.
+- Prefer documented Windows APIs and COM interfaces with explicit HRESULT/error handling, typed inputs, and read-back verification.
+- Keep provider imports lazy and platform-gated so SpeedView can start and its non-Windows unit tests can run without Windows-only modules.
+- Use a small adapter boundary so Windows integration tests can substitute fake providers.
+- Do not build a custom kernel driver, packet filter, VPN, or traffic proxy as part of this work.
+- PowerShell may be retained only as a documented fallback/diagnostic path if a required supported Windows operation has no practical documented user-mode binding. It must not be the default execution path, and any fallback must be separately tested and clearly logged.
+
+### Firewall: bind to Windows Defender Firewall
+
+Primary integration target: Windows Firewall COM automation interfaces exposed by the Windows Firewall API, especially `INetFwPolicy2`, `INetFwRules`, and `INetFwRule`.
+
+Implementation requirements:
+
+1. Implement a Windows COM provider (for example, using pywin32 or comtypes) that initializes COM correctly on each worker thread and releases COM objects safely.
+2. Use `INetFwPolicy2` to inspect firewall profile state and `INetFwRules` to enumerate, add, update, and remove rules.
+3. Create app-scoped rules by setting the executable application name/path, direction, action, enabled state, profile scope, and a stable SpeedView-owned group/name. Create inbound and outbound rules explicitly; never use a broad all-program rule.
+4. Enumerate existing rules and distinguish SpeedView-owned rules from Windows and third-party rules. Never modify/delete rules outside SpeedView's ownership marker.
+5. Verify every mutation by re-reading the exact rule collection and checking its application path, direction, action, profile, enabled state, and group. Do not report success based only on a successful COM method return.
+6. Model COM HRESULTs and access-denied/UAC failures as typed service errors. Do not silently fall back to a weaker or broader rule.
+7. Run COM operations off the Qt GUI thread. Initialize/uninitialize COM per worker thread as required by the chosen COM apartment model.
+8. Use Windows Firewall's actual policy/profile state when describing availability. Do not confuse a rule existing with the effective result when other policy, Group Policy, profile settings, or higher-precedence/conflicting rules apply.
+9. Default behavior must preserve existing system rules. "Allow" means create a SpeedView app-specific allow rule; "Disable" means create a SpeedView app-specific block rule; "Reset" removes only SpeedView-owned rules for that executable and returns control to the remaining Windows policy.
+10. Test on supported Windows versions, including standard user, elevated, UAC-cancelled, firewall service unavailable, domain/Group Policy-managed, and multiple active profiles.
+
+Do not assume the COM API can override domain policy or guarantee effective connectivity. Show the managed rule state and report policy conflicts/unknown effective state honestly.
+
+### Bandwidth throttling: use a Windows-native QoS provider, not firewall rules
+
+Windows Defender Firewall COM interfaces manage filtering rules; they do not provide a per-application bandwidth-rate limiter. Do not attempt to implement throttling by adding firewall rules.
+
+The bandwidth provider must first establish which documented Windows QoS interface can genuinely enforce the requested rate for a selected executable on supported Windows editions:
+
+1. Investigate the Windows Policy-based QoS facilities and their documented management interfaces, including whether a supported local policy can be created/read/removed programmatically without relying on shelling out to PowerShell.
+2. Separately evaluate the Windows QoS (QOS) Win32 API. Its flow/DSCP controls must not be mistaken for a bandwidth cap: `QOSSetFlow` / `QOSAddSocketToFlow` are not, by themselves, proof of per-process rate enforcement.
+3. Evaluate documented WMI/CIM management classes only if they are a supported, stable interface for creating and managing the required policy. Do not use undocumented registry edits or reverse-engineered internal classes.
+4. The provider must bind the executable identity to the policy and specify the supported direction, rate units, policy scope, and persistence behavior. Verify by reading the policy back from Windows.
+5. If documented Windows user-mode interfaces do not expose a reliable per-application bandwidth cap, stop at a capability/feasibility result. Do not claim native throttling exists merely because a QoS API can mark or prioritize traffic.
+6. Do not ship a PowerShell wrapper as "native bindings." If the only supported way to manage Policy-based QoS on the target Windows versions is through the supported NetQos/Group Policy management tooling, document that limitation and request an explicit product decision before adopting it as a fallback.
+7. Do not implement a custom WFP callout or NDIS driver in this feature. Such a driver would require a separate architecture, signing, installer, security review, and maintenance decision.
+
+**Capability gate:** bandwidth throttling is not complete until a real Windows integration test demonstrates the configured per-application rate under sustained traffic, verifies that unrelated applications are not capped, and confirms policy persistence/removal. If this gate cannot be met with documented user-mode Windows interfaces, show the control as unsupported rather than displaying a false active state.
+
 ## Feature 1 — Replace MainWindow Float button with Firewall
 
 ### User experience
@@ -86,7 +134,7 @@ Required behavior:
 - Update: `speedview/ui/resources/svg_templates.py` (MainWindow action button artwork/hit region)
 - Tests: `tests/test_firewall_service.py`, `tests/test_firewall_window.py`, and MainWindow interaction tests
 
-Keep Windows-specific firewall operations behind a service/provider boundary so the UI does not execute PowerShell or netsh commands directly.
+Keep Windows-specific firewall operations behind a service/provider boundary. The primary implementation must use the documented Windows Firewall COM interfaces described in the Windows-native integration section; PowerShell/netsh are not the default provider.
 
 ## Feature 2 — Per-application bandwidth throttling in Data Usage
 
@@ -110,7 +158,7 @@ The action must be explicit and reversible. Require confirmation before applying
 2. Resolve the selected app to a canonical executable path and stable identity. Do not apply a policy based only on a process display name.
 3. Validate the limit as a positive finite value, enforce sensible minimum/maximum values, and convert units without integer overflow or silent rounding to zero.
 4. Persist the user's per-app limit configuration so it survives application restarts.
-5. Apply and remove policies through a dedicated bandwidth-control service; do not put operating-system commands in the dialog.
+5. Apply and remove policies through a dedicated bandwidth-control service backed by a documented Windows-native provider; do not put operating-system commands in the dialog.
 6. Show whether the feature is unsupported, requires elevation, is pending, active, or failed on the current Windows version.
 7. Reconcile saved policies with actual OS state at startup. Do not display a saved limit as active if the operating system no longer has the policy.
 8. Clean up only SpeedView-owned policies when the user removes a limit or uninstalls the application, subject to explicit uninstall behavior.
@@ -121,7 +169,7 @@ The action must be explicit and reversible. Require confirmation before applying
 
 Windows Defender Firewall allow/block rules do not implement bandwidth throttling. The implementation must use a separate Windows traffic-control mechanism.
 
-- Investigate Windows Policy-based QoS / Group Policy QoS as the initial no-kernel-driver option. It can apply executable-scoped throttling in supported configurations, but its enforcement characteristics and traffic direction must be verified on supported Windows editions.
+- Investigate documented Windows Policy-based QoS management interfaces and native QoS APIs as a feasibility spike. Do not assume the Win32 QoS flow API provides rate limiting; use only a documented interface that can create, query, and remove an executable-scoped bandwidth cap.
 - Treat outbound and inbound limits as separate capabilities. Do not promise symmetrical upload/download throttling unless a tested provider can enforce both directions for a specific application.
 - If the initial Windows QoS provider supports only outbound throttling, expose that honestly as an **Upload / outbound limit**. Mark download/inbound limiting as unsupported rather than presenting a control that does nothing.
 - Do not introduce a packet-filter driver or third-party traffic-shaping dependency in the first implementation. A Windows Filtering Platform callout/driver would materially increase installation, signing, compatibility, and security complexity and should require a separate product decision.
@@ -129,6 +177,9 @@ Windows Defender Firewall allow/block rules do not implement bandwidth throttlin
 
 ### Suggested implementation files
 
+- New: `speedview/platform/windows/firewall_com_provider.py` (Windows Firewall COM binding)
+- New: `speedview/platform/windows/qos_provider.py` (native QoS feasibility/provider boundary; only implement a real supported limiter)
+- New: `speedview/platform/windows/com_runtime.py` (COM apartment lifecycle/helper, if needed)
 - New: `speedview/services/bandwidth_limit_service.py`
 - New: `speedview/models/bandwidth_policy.py`
 - Update: `speedview/ui/data_usage_dialog.py`
@@ -175,9 +226,9 @@ Do not refactor the whole application into a new platform architecture for these
 |---|---|---|
 | 1 | MainWindow button replacement | Float hit region/artwork is replaced by Firewall; Firewall opens as a separate widget; existing Float mode remains available through its existing supported path; no click-region overlap |
 | 2 | Firewall discovery and read-only state | Installed/active app discovery works; executable paths are canonicalized; duplicates are removed; existing firewall state is shown without modifying system rules |
-| 3 | Firewall Allow / Disable actions | SpeedView-owned per-app rules can be created, updated, queried, and removed; elevation failures are handled; unrelated firewall rules remain untouched |
+| 3 | Windows Firewall COM provider | COM-based app rules can be created, updated, queried, and removed; rule read-back verification passes; elevation failures are handled; unrelated rules remain untouched |
 | 4 | Data Usage app selection and limit UI | User can select an app, enter a limit, see units/direction/status, and remove a saved limit; unsupported capability is clearly reported |
-| 5 | Windows bandwidth provider | A tested OS mechanism enforces the supported per-app direction; no fake success; policies survive restart and reconcile with OS state |
+| 5 | Native Windows QoS feasibility and provider | Prove a documented Windows-native user-mode interface can enforce the per-app rate; if proven, implement/read-back/reconcile it; otherwise mark throttling unsupported and request a separate decision before any fallback/driver approach |
 | 6 | Regression, UX and packaging | UI remains responsive; app lifecycle and uninstall cleanup are tested; documentation accurately describes Windows/version/elevation limitations |
 
 ## Regression and acceptance tests
@@ -218,7 +269,7 @@ Do not refactor the whole application into a new platform architecture for these
 
 - No privileged operation runs on the Qt GUI thread.
 - All worker threads are bounded, cancellable where possible, and shut down cleanly.
-- OS command arguments are safely serialized; no app path is concatenated into executable shell text.
+- Firewall operations use the Windows Firewall COM provider as the primary path; COM initialization and release are correct per worker thread.\n- No undocumented registry edits or shell-command concatenation are used for firewall or QoS policy changes.\n- Any explicitly approved fallback is isolated, logged, safely serialized, and tested separately.
 - Windows integration tests run on supported Windows versions; mocked provider tests run in ordinary CI.
 - No changes to updater, installer, or unrelated network-monitor behavior are bundled into these feature commits unless required and separately tested.
 
@@ -235,4 +286,4 @@ The following are outside this SpeedView feature plan:
 
 ## Definition of done
 
-The work is complete when the MainWindow has a working Firewall entry point in place of the visible Float button; the Firewall widget can safely list discoverable apps and manage only SpeedView-owned allow/block rules; and Data Usage can configure, apply, verify, and remove a per-app bandwidth limit using a real supported Windows enforcement mechanism. Unsupported directions and permission limitations must be communicated honestly. Existing monitoring, tray, floating mode, network testing, settings, and usage history must continue to work.
+The work is complete when the MainWindow has a working Firewall entry point in place of the visible Float button; the Firewall widget uses documented Windows Firewall COM bindings to list discoverable apps and safely manage only SpeedView-owned allow/block rules; and Data Usage can configure, apply, verify, and remove a per-app bandwidth limit using a proven documented Windows-native QoS mechanism. If no supported user-mode native rate-limiting interface is available, the bandwidth control must remain explicitly unsupported until a separate fallback/driver decision is approved. Unsupported directions and permission limitations must be communicated honestly. Existing monitoring, tray, floating mode, network testing, settings, and usage history must continue to work.
