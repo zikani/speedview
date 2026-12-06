@@ -37,6 +37,9 @@ class TestUIAndPackaging(unittest.TestCase):
         cls._app = QApplication.instance() or QApplication(sys.argv)
 
     def test_svg_updates_and_branding_icons(self):
+        self.assertIn("FIREWALL", MAIN_SVG_TEMPLATE)
+        self.assertIn('id="firewallButton"', MAIN_SVG_TEMPLATE)
+        self.assertNotIn("FLOAT", MAIN_SVG_TEMPLATE)
         self.assertIn("USAGE", MAIN_SVG_TEMPLATE)
         self.assertNotIn("HISTORY", MAIN_SVG_TEMPLATE)
         self.assertIn('id="pingBadge"', MAIN_SVG_TEMPLATE)

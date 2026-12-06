@@ -1,60 +1,691 @@
 import sys
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QShortcut, QApplication, QMessageBox
-from PyQt5.QtSvg import QSvgWidget
-from PyQt5.QtCore import Qt, QByteArray, QTimer, pyqtSignal
-from PyQt5.QtGui import QKeySequence
+from typing import Dict, List, Optional
 
+from PyQt5.QtCore import QByteArray, QPoint, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QKeySequence
+from PyQt5.QtSvg import QSvgWidget
+from PyQt5.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QShortcut,
+    QVBoxLayout,
+    QWidget,
+)
+
+from speedview.models.bandwidth_policy import (
+    BANDWIDTH_DIRECTION_LABEL,
+    BandwidthPolicy,
+    BandwidthValidationError,
+    VALID_BANDWIDTH_UNITS,
+    format_bandwidth_limit,
+    validate_bandwidth_limit,
+)
 from speedview.models.data_usage import DataUsageTracker, format_bytes
+from speedview.models.firewall_app import (
+    ApplicationIdentity,
+    BandwidthPolicyState,
+    canonical_identity_key,
+    canonicalize_executable_path,
+)
+from speedview.services.bandwidth_limit_service import BandwidthCapability, BandwidthLimitService
+from speedview.services.firewall_service import FirewallService
 from speedview.ui.resources.svg_templates import DATA_USAGE_SVG_TEMPLATE
 from speedview.utils.icon_utils import get_app_icon
 from speedview.utils.svg_utils import apply_rounded_mask, update_data_usage_svg
 
 
+DATA_USAGE_CONTROL_QSS = """
+QWidget#dataUsageRoot {
+    background-color: #0B1220;
+    border: 1.5px solid #223447;
+    border-radius: 22px;
+    color: #F2F6FF;
+    font-family: Inter, 'SF Pro Display', 'Segoe UI', Roboto, Arial, sans-serif;
+}
+QFrame#bwControlCard {
+    background-color: #111B2E;
+    border: 1px solid #1E2E4A;
+    border-radius: 14px;
+}
+QComboBox, QLineEdit {
+    background-color: #080E1A;
+    color: #F2F6FF;
+    border: 1px solid #243656;
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 11.5px;
+}
+QComboBox:focus, QLineEdit:focus {
+    border-color: #22D3EE;
+}
+QComboBox QAbstractItemView {
+    background-color: #0E1628;
+    color: #F2F6FF;
+    selection-background-color: #1E3A5F;
+}
+QPushButton {
+    background-color: #16233B;
+    color: #E2ECFF;
+    border: 1px solid #283C61;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton:hover:!disabled {
+    background-color: #1E2F4E;
+    border-color: #22D3EE;
+}
+QPushButton:disabled {
+    background-color: #0E1626;
+    color: #526482;
+    border-color: #182338;
+}
+QPushButton#bwApplyBtn {
+    background-color: #2563EB;
+    color: #FFFFFF;
+    border-color: #3B82F6;
+    font-weight: 700;
+}
+QPushButton#bwApplyBtn:hover:!disabled {
+    background-color: #3B82F6;
+}
+QPushButton#bwRemoveBtn {
+    background-color: #4A1926;
+    color: #FFB4C2;
+    border-color: #882942;
+}
+QPushButton#bwRemoveBtn:hover:!disabled {
+    background-color: #662133;
+    border-color: #FF5C7A;
+}
+"""
+
+
+def _policy_badge_style(state: BandwidthPolicyState) -> str:
+    if state == BandwidthPolicyState.ACTIVE:
+        return (
+            "background-color: #0D3B32; color: #2EE6A6; border: 1px solid #1D6E5C; "
+            "border-radius: 5px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+        )
+    if state in (BandwidthPolicyState.FAILED, BandwidthPolicyState.MISSING, BandwidthPolicyState.UNSUPPORTED):
+        return (
+            "background-color: #3B2B10; color: #FBBF24; border: 1px solid #7C5A1B; "
+            "border-radius: 5px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+        )
+    if state == BandwidthPolicyState.CONFIGURED:
+        return (
+            "background-color: #102A42; color: #7DD3FC; border: 1px solid #1E4B73; "
+            "border-radius: 5px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+        )
+    return (
+        "background-color: #16233B; color: #8FA3C9; border: 1px solid #283C61; "
+        "border-radius: 5px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+    )
+
+
+class _BandwidthSyncWorker(QThread):
+    completed = pyqtSignal(object, object, object, str)
+
+    def __init__(self, bw_service: BandwidthLimitService, fw_service: FirewallService):
+        super().__init__()
+        self.bw_service = bw_service
+        self.fw_service = fw_service
+
+    def run(self):
+        try:
+            capability = self.bw_service.probe_capabilities()
+            policies = self.bw_service.reconcile_policies()
+            discovered = self.fw_service.discover_installed_apps()
+            self.completed.emit(capability, policies, discovered, "")
+        except Exception as exc:
+            self.completed.emit(None, [], [], str(exc))
+
+
+class _BandwidthActionWorker(QThread):
+    completed = pyqtSignal(str, str, object, str)
+
+    def __init__(
+        self,
+        bw_service: BandwidthLimitService,
+        action: str,
+        executable_path: str,
+        display_name: str,
+        limit_value: float = 0.0,
+        limit_unit: str = "Mbps",
+    ):
+        super().__init__()
+        self.bw_service = bw_service
+        self.action = action
+        self.executable_path = executable_path
+        self.display_name = display_name
+        self.limit_value = limit_value
+        self.limit_unit = limit_unit
+
+    def run(self):
+        try:
+            if self.action == "apply":
+                policy = self.bw_service.apply_limit(
+                    executable_path=self.executable_path,
+                    display_name=self.display_name,
+                    limit_value=self.limit_value,
+                    limit_unit=self.limit_unit,
+                )
+                self.completed.emit("apply", self.executable_path, policy, "")
+            elif self.action == "remove":
+                self.bw_service.remove_limit(self.executable_path)
+                self.completed.emit("remove", self.executable_path, None, "")
+            else:
+                raise ValueError(f"Unsupported bandwidth action: {self.action}")
+        except Exception as exc:
+            self.completed.emit(self.action, self.executable_path, None, str(exc))
+
+
 class DataUsageDialog(QWidget):
-    """Frameless SVG-rendered Data Usage window showing Daily/Monthly & App | Data | Date."""
+    """Frameless SVG-rendered Data Usage window with per-app Upload/Outbound bandwidth controls."""
 
     closed = pyqtSignal()
 
-    def __init__(self, tracker=None, parent=None):
+    def __init__(
+        self,
+        tracker=None,
+        parent=None,
+        bandwidth_service: Optional[BandwidthLimitService] = None,
+        firewall_service: Optional[FirewallService] = None,
+        auto_sync: bool = True,
+    ):
         super().__init__(parent)
         self.tracker = tracker or DataUsageTracker()
+        self.bandwidth_service = bandwidth_service or BandwidthLimitService()
+        self.firewall_service = firewall_service or FirewallService()
         self.mode = "daily"
         self.dragging = False
         self.drag_start_position = None
+        self._closing = False
+        self._busy = False
+
+        self._capability = BandwidthCapability(
+            supported=False,
+            outbound_supported=False,
+            inbound_supported=False,
+            requires_elevation=True,
+            reason="Checking Windows QoS capabilities...",
+        )
+        self._policies_by_key: Dict[str, BandwidthPolicy] = {}
+        self._discovered_apps: List[ApplicationIdentity] = []
+        self._latest_usage_rows: List[dict] = []
+        self._selectable_entries: List[dict] = []
+        self._sync_worker: Optional[_BandwidthSyncWorker] = None
+        self._action_worker: Optional[_BandwidthActionWorker] = None
 
         self.setup_ui()
         self.setup_shortcuts()
+        self._load_cached_policies()
         self.refresh_display()
+        if auto_sync:
+            self.sync_bandwidth_state()
 
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.refresh_display)
         self.refresh_timer.start(2000)
 
     def setup_ui(self):
-        self.setWindowTitle("SpeedView - Data Usage")
+        self.setObjectName("dataUsageRoot")
+        self.setWindowTitle("SpeedView - Data Usage & Bandwidth Control")
         self.setWindowIcon(get_app_icon())
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setStyleSheet("background: transparent;")
-        self.setFixedSize(520, 480)
-        apply_rounded_mask(self, 4, 4, 512, 472, radius=24)
+        self.setAttribute(Qt.WA_TranslucentBackground, False)
+        self.setFixedSize(540, 660)
+        apply_rounded_mask(self, 0, 0, 540, 660, radius=22)
+        self.setStyleSheet(DATA_USAGE_CONTROL_QSS)
 
-        self.layout = QVBoxLayout()
-        self.layout.setContentsMargins(0, 0, 0, 0)
-        self.setLayout(self.layout)
+        self.layout = QVBoxLayout(self)
+        self.layout.setContentsMargins(10, 8, 10, 10)
+        self.layout.setSpacing(8)
 
-        self.svg_widget = QSvgWidget()
+        self.svg_widget = QSvgWidget(self)
+        self.svg_widget.setFixedSize(520, 396)
         self.svg_widget.setStyleSheet("background: transparent;")
-        self.layout.addWidget(self.svg_widget)
+        self.layout.addWidget(self.svg_widget, 0, Qt.AlignHCenter)
         self.svg_widget.mousePressEvent = self.handle_svg_mouse_press
+
+        # Per-Application Bandwidth Control card
+        self.control_card = QFrame(self)
+        self.control_card.setObjectName("bwControlCard")
+        c_layout = QVBoxLayout(self.control_card)
+        c_layout.setContentsMargins(12, 10, 12, 10)
+        c_layout.setSpacing(6)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(6)
+        card_title = QLabel("PER-APP BANDWIDTH LIMIT", self.control_card)
+        card_title.setStyleSheet(
+            "color: #F2F6FF; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; background: transparent;"
+        )
+        hdr_row.addWidget(card_title)
+
+        self.direction_badge = QLabel(f"{BANDWIDTH_DIRECTION_LABEL} Only", self.control_card)
+        self.direction_badge.setStyleSheet(
+            "background-color: #102A42; color: #7DD3FC; border: 1px solid #1E4B73; "
+            "border-radius: 5px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
+        )
+        hdr_row.addWidget(self.direction_badge)
+        hdr_row.addStretch(1)
+
+        self.refresh_apps_btn = QPushButton("Refresh Apps", self.control_card)
+        self.refresh_apps_btn.clicked.connect(self.sync_bandwidth_state)
+        hdr_row.addWidget(self.refresh_apps_btn)
+        c_layout.addLayout(hdr_row)
+
+        self.disclaimer_label = QLabel(
+            "Estimated usage above is separate from OS throttling. Download / inbound limiting is unsupported without a kernel driver.",
+            self.control_card,
+        )
+        self.disclaimer_label.setWordWrap(True)
+        self.disclaimer_label.setStyleSheet("color: #8FA3C9; font-size: 10px; background: transparent;")
+        c_layout.addWidget(self.disclaimer_label)
+
+        # App selection row
+        app_row = QHBoxLayout()
+        app_row.setSpacing(8)
+        app_lbl = QLabel("App:", self.control_card)
+        app_lbl.setStyleSheet("color: #CBD5F5; font-size: 11.5px; font-weight: 600; background: transparent;")
+        app_row.addWidget(app_lbl)
+
+        self.app_combo = QComboBox(self.control_card)
+        self.app_combo.setObjectName("bwAppCombo")
+        self.app_combo.currentIndexChanged.connect(self._on_selected_app_changed)
+        app_row.addWidget(self.app_combo, 1)
+        c_layout.addLayout(app_row)
+
+        # Selected app status row
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(8)
+        self.selected_usage_label = QLabel("Est. usage: 0 B", self.control_card)
+        self.selected_usage_label.setStyleSheet("color: #22D3EE; font-size: 11px; font-weight: 600; background: transparent;")
+        meta_row.addWidget(self.selected_usage_label)
+
+        self.policy_status_badge = QLabel(BandwidthPolicyState.NONE.value, self.control_card)
+        self.policy_status_badge.setStyleSheet(_policy_badge_style(BandwidthPolicyState.NONE))
+        meta_row.addWidget(self.policy_status_badge)
+        meta_row.addStretch(1)
+
+        self.effective_limit_label = QLabel("Limit: None", self.control_card)
+        self.effective_limit_label.setStyleSheet("color: #CBD5F5; font-size: 11px; font-weight: 600; background: transparent;")
+        meta_row.addWidget(self.effective_limit_label)
+        c_layout.addLayout(meta_row)
+
+        self.selected_path_label = QLabel("Executable: Select an application", self.control_card)
+        self.selected_path_label.setStyleSheet("color: #8FA3C9; font-size: 10.5px; background: transparent;")
+        c_layout.addWidget(self.selected_path_label)
+
+        # Limit input row
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(6)
+        rate_lbl = QLabel("Upload Max:", self.control_card)
+        rate_lbl.setStyleSheet("color: #CBD5F5; font-size: 11px; font-weight: 600; background: transparent;")
+        ctrl_row.addWidget(rate_lbl)
+
+        self.limit_input = QLineEdit(self.control_card)
+        self.limit_input.setObjectName("bwLimitInput")
+        self.limit_input.setPlaceholderText("e.g. 5")
+        self.limit_input.setFixedWidth(90)
+        ctrl_row.addWidget(self.limit_input)
+
+        self.unit_combo = QComboBox(self.control_card)
+        self.unit_combo.setObjectName("bwUnitCombo")
+        for unit in VALID_BANDWIDTH_UNITS:
+            self.unit_combo.addItem(unit)
+        self.unit_combo.setCurrentText("Mbps")
+        self.unit_combo.setFixedWidth(74)
+        ctrl_row.addWidget(self.unit_combo)
+
+        self.apply_limit_btn = QPushButton("Apply Limit", self.control_card)
+        self.apply_limit_btn.setObjectName("bwApplyBtn")
+        self.apply_limit_btn.clicked.connect(self.apply_selected_limit)
+        ctrl_row.addWidget(self.apply_limit_btn)
+
+        self.remove_limit_btn = QPushButton("Remove Limit", self.control_card)
+        self.remove_limit_btn.setObjectName("bwRemoveBtn")
+        self.remove_limit_btn.clicked.connect(self.remove_selected_limit)
+        ctrl_row.addWidget(self.remove_limit_btn)
+        c_layout.addLayout(ctrl_row)
+
+        # Capability / last result line
+        self.operation_result_label = QLabel(self._capability.reason, self.control_card)
+        self.operation_result_label.setWordWrap(True)
+        self.operation_result_label.setStyleSheet("color: #9FB3D9; font-size: 10.5px; background: transparent;")
+        c_layout.addWidget(self.operation_result_label)
+
+        self.layout.addWidget(self.control_card)
 
     def setup_shortcuts(self):
         QShortcut(QKeySequence("Esc"), self, self.close)
+
+    def _load_cached_policies(self):
+        try:
+            saved = self.bandwidth_service.get_all_policies()
+        except Exception:
+            saved = []
+        self._policies_by_key = {canonical_identity_key(p.executable_path): p for p in saved}
+
+    def sync_bandwidth_state(self):
+        if self._closing or self._busy:
+            return
+        self._set_busy(True, "Probing Windows QoS capabilities and reconciling saved policies...")
+        worker = _BandwidthSyncWorker(self.bandwidth_service, self.firewall_service)
+        worker.completed.connect(self._on_sync_completed)
+        self._sync_worker = worker
+        worker.start()
+
+    def _on_sync_completed(self, capability, policies, discovered, error_msg: str):
+        if self._closing:
+            return
+        if capability is not None:
+            self._capability = capability
+        self._policies_by_key = {canonical_identity_key(p.executable_path): p for p in (policies or [])}
+        self._discovered_apps = list(discovered or [])
+        self._rebuild_selectable_apps()
+        if error_msg:
+            self._set_busy(False, f"Capability check error: {error_msg}", is_error=True)
+        else:
+            self._set_busy(False, self._capability.reason, is_error=False)
+        self._update_selected_app_details()
+
+    def _set_busy(self, busy: bool, status_text: Optional[str] = None, is_error: bool = False):
+        self._busy = busy
+        self.refresh_apps_btn.setEnabled(not busy)
+        if status_text is not None:
+            color = "#FF8CA1" if is_error else ("#7DD3FC" if busy else "#9FB3D9")
+            self.operation_result_label.setStyleSheet(f"color: {color}; font-size: 10.5px; background: transparent;")
+            self.operation_result_label.setText(status_text)
+        self._update_action_button_states()
+
+    def _rebuild_selectable_apps(self):
+        prev_selection_key = None
+        idx = self.app_combo.currentIndex()
+        if 0 <= idx < len(self._selectable_entries):
+            prev_selection_key = self._selectable_entries[idx]["key"]
+
+        # Map discovered apps by canonical key AND lowercase base name for resolving tracker rows
+        discovered_by_key: Dict[str, ApplicationIdentity] = {}
+        discovered_by_name: Dict[str, ApplicationIdentity] = {}
+        for app_obj in self._discovered_apps:
+            discovered_by_key[app_obj.identity_key] = app_obj
+            norm_disp = (app_obj.display_name or "").strip().lower()
+            if norm_disp and norm_disp not in discovered_by_name:
+                discovered_by_name[norm_disp] = app_obj
+            if app_obj.executable_path:
+                stem = app_obj.executable_path.replace("\\", "/").split("/")[-1].lower()
+                if stem not in discovered_by_name:
+                    discovered_by_name[stem] = app_obj
+                if stem.endswith(".exe"):
+                    discovered_by_name.setdefault(stem[:-4], app_obj)
+
+        merged: Dict[str, dict] = {}
+        ordered_keys: List[str] = []
+
+        # 1. Primary source: Data Usage rows (preserving usage bytes)
+        for row in self._latest_usage_rows:
+            app_name = str(row.get("app") or "Unknown")
+            raw_exe = canonicalize_executable_path(row.get("executable_path"))
+            if not raw_exe:
+                matched = discovered_by_name.get(app_name.strip().lower())
+                if matched is None and not app_name.lower().endswith(".exe"):
+                    matched = discovered_by_name.get(f"{app_name.strip().lower()}.exe")
+                if matched and matched.executable_path:
+                    raw_exe = matched.executable_path
+
+            key = canonical_identity_key(raw_exe, app_name)
+            if key not in merged:
+                merged[key] = {
+                    "key": key,
+                    "display_name": app_name,
+                    "executable_path": raw_exe,
+                    "bytes": int(row.get("bytes") or 0),
+                    "has_usage": True,
+                }
+                ordered_keys.append(key)
+            else:
+                merged[key]["bytes"] += int(row.get("bytes") or 0)
+
+        # 2. Secondary source: persisted policies not yet in today's/month's rows
+        for pol in self._policies_by_key.values():
+            key = canonical_identity_key(pol.executable_path)
+            if key not in merged:
+                merged[key] = {
+                    "key": key,
+                    "display_name": pol.display_name,
+                    "executable_path": pol.executable_path,
+                    "bytes": 0,
+                    "has_usage": False,
+                }
+                ordered_keys.append(key)
+
+        # 3. Tertiary source: discovered apps (including 0 B active/installed apps)
+        for app_obj in self._discovered_apps:
+            if not app_obj.is_resolvable or not app_obj.executable_path:
+                continue
+            key = app_obj.identity_key
+            if key not in merged:
+                merged[key] = {
+                    "key": key,
+                    "display_name": app_obj.display_name,
+                    "executable_path": app_obj.executable_path,
+                    "bytes": 0,
+                    "has_usage": False,
+                }
+                ordered_keys.append(key)
+
+        entries = [merged[k] for k in ordered_keys]
+        self._selectable_entries = entries
+
+        self.app_combo.blockSignals(True)
+        self.app_combo.clear()
+        for entry in entries:
+            usage_tag = format_bytes(entry["bytes"]) if entry["has_usage"] else "0 B (no usage yet)"
+            pol = self._policies_by_key.get(entry["key"])
+            pol_tag = f" • Limit: {format_bandwidth_limit(pol.limit_kbps, pol.limit_value, pol.limit_unit)}" if pol else ""
+            self.app_combo.addItem(f"{entry['display_name']} — {usage_tag}{pol_tag}")
+
+        target_index = 0
+        if prev_selection_key:
+            for i, entry in enumerate(entries):
+                if entry["key"] == prev_selection_key:
+                    target_index = i
+                    break
+        if entries:
+            self.app_combo.setCurrentIndex(target_index)
+        self.app_combo.blockSignals(False)
+
+    def _current_entry(self) -> Optional[dict]:
+        idx = self.app_combo.currentIndex()
+        if 0 <= idx < len(self._selectable_entries):
+            return self._selectable_entries[idx]
+        return None
+
+    def _on_selected_app_changed(self, _idx: int):
+        entry = self._current_entry()
+        if entry:
+            pol = self._policies_by_key.get(entry["key"])
+            if pol:
+                self.limit_input.setText(
+                    f"{int(pol.limit_value)}" if float(pol.limit_value).is_integer() else f"{pol.limit_value}"
+                )
+                self.unit_combo.setCurrentText(pol.limit_unit)
+            elif not self.limit_input.text().strip():
+                self.limit_input.setText("")
+        self._update_selected_app_details()
+
+    def _update_action_button_states(self):
+        entry = self._current_entry()
+        has_exe = bool(entry and entry.get("executable_path"))
+        has_policy = bool(entry and entry["key"] in self._policies_by_key)
+        can_enforce = bool(self._capability.supported and self._capability.outbound_supported)
+
+        self.apply_limit_btn.setEnabled((not self._busy) and has_exe and can_enforce)
+        self.remove_limit_btn.setEnabled((not self._busy) and has_exe and has_policy)
+
+    def _update_selected_app_details(self):
+        entry = self._current_entry()
+        if not entry:
+            self.selected_usage_label.setText("Est. usage: 0 B")
+            self.selected_path_label.setStyleSheet("color: #8FA3C9; font-size: 10.5px; background: transparent;")
+            self.selected_path_label.setText("Executable: No discoverable or tracked apps available")
+            self.policy_status_badge.setText(BandwidthPolicyState.NONE.value)
+            self.policy_status_badge.setStyleSheet(_policy_badge_style(BandwidthPolicyState.NONE))
+            self.effective_limit_label.setText("Limit: None")
+            self._update_action_button_states()
+            return
+
+        period = "today" if self.mode == "daily" else "this month"
+        usage_str = format_bytes(entry["bytes"]) if entry["has_usage"] else "0 B"
+        self.selected_usage_label.setText(f"Est. usage ({period}): {usage_str}")
+
+        exe_path = entry.get("executable_path")
+        if exe_path:
+            short_path = exe_path if len(exe_path) <= 68 else f"...{exe_path[-65:]}"
+            self.selected_path_label.setStyleSheet("color: #8FA3C9; font-size: 10.5px; background: transparent;")
+            self.selected_path_label.setText(f"Executable: {short_path}")
+            self.selected_path_label.setToolTip(exe_path)
+        else:
+            self.selected_path_label.setStyleSheet("color: #FBBF24; font-size: 10.5px; background: transparent;")
+            self.selected_path_label.setText("Executable path unresolved — cannot apply OS policy by display name alone.")
+            self.selected_path_label.setToolTip("")
+
+        pol = self._policies_by_key.get(entry["key"])
+        if pol is not None:
+            state = pol.state
+            self.policy_status_badge.setText(state.value)
+            self.policy_status_badge.setStyleSheet(_policy_badge_style(state))
+            rate_txt = format_bandwidth_limit(pol.limit_kbps, pol.limit_value, pol.limit_unit)
+            self.effective_limit_label.setText(f"{BANDWIDTH_DIRECTION_LABEL}: {rate_txt}")
+        else:
+            state = BandwidthPolicyState.UNSUPPORTED if not self._capability.supported else BandwidthPolicyState.NONE
+            self.policy_status_badge.setText(state.value)
+            self.policy_status_badge.setStyleSheet(_policy_badge_style(state))
+            self.effective_limit_label.setText("Limit: None")
+
+        self._update_action_button_states()
+
+    def select_app_by_name(self, app_name: str):
+        target = (app_name or "").strip().lower()
+        for i, entry in enumerate(self._selectable_entries):
+            if entry["display_name"].strip().lower() == target:
+                self.app_combo.setCurrentIndex(i)
+                return True
+        return False
+
+    def apply_selected_limit(self):
+        if self._closing or self._busy:
+            return
+        entry = self._current_entry()
+        if not entry or not entry.get("executable_path"):
+            self._set_busy(False, "Cannot apply limit: selected application has no resolved executable path.", is_error=True)
+            return
+        if not self._capability.supported or not self._capability.outbound_supported:
+            self._set_busy(False, self._capability.reason, is_error=True)
+            return
+
+        raw_val = self.limit_input.text().strip()
+        try:
+            numeric_val = float(raw_val)
+        except ValueError:
+            self._set_busy(False, "Enter a valid positive number for the bandwidth limit.", is_error=True)
+            return
+
+        unit = self.unit_combo.currentText()
+        try:
+            norm_val, norm_unit, limit_kbps, _bps = validate_bandwidth_limit(numeric_val, unit)
+        except BandwidthValidationError as exc:
+            self._set_busy(False, str(exc), is_error=True)
+            return
+
+        formatted = format_bandwidth_limit(limit_kbps, norm_val, norm_unit)
+        reply = QMessageBox.question(
+            self,
+            "Confirm Bandwidth Limit",
+            f"Apply a {BANDWIDTH_DIRECTION_LABEL} limit of {formatted} to:\n"
+            f"{entry['display_name']}\n({entry['executable_path']})\n\n"
+            "Download / inbound speed is NOT throttled. Administrator approval may be requested.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            self._set_busy(False, "Bandwidth limit change cancelled.", is_error=False)
+            return
+
+        self._set_busy(True, f"Applying {formatted} {BANDWIDTH_DIRECTION_LABEL} policy to {entry['display_name']}...")
+        worker = _BandwidthActionWorker(
+            bw_service=self.bandwidth_service,
+            action="apply",
+            executable_path=entry["executable_path"],
+            display_name=entry["display_name"],
+            limit_value=norm_val,
+            limit_unit=norm_unit,
+        )
+        worker.completed.connect(self._on_action_completed)
+        self._action_worker = worker
+        worker.start()
+
+    def remove_selected_limit(self):
+        if self._closing or self._busy:
+            return
+        entry = self._current_entry()
+        if not entry or not entry.get("executable_path"):
+            self._set_busy(False, "No resolved executable selected to remove limit.", is_error=True)
+            return
+
+        self._set_busy(True, f"Removing SpeedView QoS limit for {entry['display_name']}...")
+        worker = _BandwidthActionWorker(
+            bw_service=self.bandwidth_service,
+            action="remove",
+            executable_path=entry["executable_path"],
+            display_name=entry["display_name"],
+        )
+        worker.completed.connect(self._on_action_completed)
+        self._action_worker = worker
+        worker.start()
+
+    def _on_action_completed(self, action: str, executable_path: str, policy, error_msg: str):
+        if self._closing:
+            return
+        key = canonical_identity_key(executable_path)
+        if error_msg:
+            self._load_cached_policies()
+            self._rebuild_selectable_apps()
+            self._set_busy(False, f"Policy update failed: {error_msg}", is_error=True)
+            self._update_selected_app_details()
+            return
+
+        if action == "apply" and policy is not None:
+            self._policies_by_key[key] = policy
+            self._rebuild_selectable_apps()
+            rate_txt = format_bandwidth_limit(policy.limit_kbps, policy.limit_value, policy.limit_unit)
+            self._set_busy(
+                False,
+                f"Active {BANDWIDTH_DIRECTION_LABEL} limit verified for {policy.display_name}: {rate_txt}.",
+                is_error=False,
+            )
+        elif action == "remove":
+            self._policies_by_key.pop(key, None)
+            self._rebuild_selectable_apps()
+            self._set_busy(False, "Removed SpeedView QoS bandwidth limit cleanly.", is_error=False)
+        else:
+            self._set_busy(False, "Policy state updated.", is_error=False)
+        self._update_selected_app_details()
 
     def refresh_display(self):
         daily_total, daily_rows = self.tracker.get_daily_usage()
         monthly_total, monthly_rows = self.tracker.get_monthly_usage()
         rows = daily_rows if self.mode == "daily" else monthly_rows
+        self._latest_usage_rows = list(rows)
 
         svg_content = update_data_usage_svg(
             DATA_USAGE_SVG_TEMPLATE,
@@ -67,6 +698,9 @@ class DataUsageDialog(QWidget):
             self.svg_widget.load(QByteArray(svg_content.encode("utf-8")))
         except RuntimeError:
             pass
+
+        self._rebuild_selectable_apps()
+        self._update_selected_app_details()
 
     def handle_svg_mouse_press(self, event):
         if event.button() != Qt.LeftButton:
@@ -118,6 +752,14 @@ class DataUsageDialog(QWidget):
             event.accept()
             return
 
+        # Clicking an app row inside the SVG usage table selects it for bandwidth control
+        if 34 <= svg_x <= 486 and 208 <= svg_y <= 411 and self._latest_usage_rows:
+            row_idx = int((svg_y - 208) // 29)
+            if 0 <= row_idx < len(self._latest_usage_rows[:7]):
+                self.select_app_by_name(self._latest_usage_rows[row_idx].get("app", ""))
+                event.accept()
+                return
+
         # Drag window anywhere else
         self.dragging = True
         self.drag_start_position = event.globalPos() - self.frameGeometry().topLeft()
@@ -139,7 +781,11 @@ class DataUsageDialog(QWidget):
         super().showEvent(event)
 
     def closeEvent(self, event):
+        self._closing = True
         self.refresh_timer.stop()
+        for worker in (self._sync_worker, self._action_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(2500)
         self.closed.emit()
         event.accept()
 

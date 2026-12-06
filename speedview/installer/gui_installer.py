@@ -530,8 +530,15 @@ class InstallerCore:
             "uninstaller": uninstaller_path,
         }
 
-    def uninstall(self, install_dir=None, stop_running=True, allow_deferred_cleanup=True, progress_callback=None):
-        """Safely remove validated SpeedView application folder, shortcuts, autostart, and uninstall registry entry."""
+    def uninstall(
+        self,
+        install_dir=None,
+        stop_running=True,
+        allow_deferred_cleanup=True,
+        cleanup_network_policies=True,
+        progress_callback=None,
+    ):
+        """Safely remove validated SpeedView application folder, SpeedView-owned network policies, shortcuts, autostart, and uninstall registry entry."""
         target_dir = self.validate_uninstall_target(install_dir or INSTALL_DIR)
         if progress_callback:
             progress_callback(10, "Stopping SpeedView background process...")
@@ -539,8 +546,24 @@ class InstallerCore:
         if stop_running:
             self._stop_running_app(target_dir)
 
+        if cleanup_network_policies:
+            if progress_callback:
+                progress_callback(25, "Cleaning up SpeedView-owned firewall & bandwidth policies...")
+            try:
+                from speedview.services.firewall_service import FirewallService
+
+                FirewallService().cleanup_all_rules()
+            except Exception as exc:
+                logger.warning("Skipping firewall cleanup during uninstall: %s", exc)
+            try:
+                from speedview.services.bandwidth_limit_service import BandwidthLimitService
+
+                BandwidthLimitService().cleanup_all_policies()
+            except Exception as exc:
+                logger.warning("Skipping bandwidth policy cleanup during uninstall: %s", exc)
+
         if progress_callback:
-            progress_callback(35, "Removing Desktop & Start Menu shortcuts...")
+            progress_callback(45, "Removing Desktop & Start Menu shortcuts...")
         remove_desktop_shortcut()
         remove_start_menu_shortcut()
         apply_startup_setting(False)

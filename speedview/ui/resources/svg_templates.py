@@ -63,7 +63,7 @@ MAIN_SVG_TEMPLATE = """
       <stop offset="100%" stop-color="#2563EB" />
     </linearGradient>
 
-    <linearGradient id="floatButtonGradient" x1="0%" y1="0%" x2="0%" y2="100%">
+    <linearGradient id="firewallButtonGradient" x1="0%" y1="0%" x2="0%" y2="100%">
       <stop offset="0%" stop-color="#0891B2" />
       <stop offset="100%" stop-color="#155E75" />
     </linearGradient>
@@ -192,10 +192,10 @@ MAIN_SVG_TEMPLATE = """
     <text x="250" y="425" text-anchor="middle" font-size="13" font-weight="700" letter-spacing="0.8" fill="#FFFFFF">TEST NETWORK</text>
   </g>
 
-  <!-- Float button -->
-  <g id="floatButtonGroup" class="interactive-button">
-    <rect id="floatButton" x="50" y="400" width="100" height="40" rx="20" fill="url(#floatButtonGradient)" class="button" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1" opacity="0.95"/>
-    <text x="100" y="425" text-anchor="middle" font-size="13" font-weight="700" letter-spacing="0.8" fill="#FFFFFF">FLOAT</text>
+  <!-- Firewall button -->
+  <g id="firewallButtonGroup" class="interactive-button">
+    <rect id="firewallButton" x="50" y="400" width="100" height="40" rx="20" fill="url(#firewallButtonGradient)" class="button" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="1" opacity="0.95"/>
+    <text x="100" y="425" text-anchor="middle" font-size="13" font-weight="700" letter-spacing="0.8" fill="#FFFFFF">FIREWALL</text>
   </g>
 
   <!-- Usage button -->

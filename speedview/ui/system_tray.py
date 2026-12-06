@@ -18,11 +18,15 @@ class SystemTray:
         actions = [
             ("Show", self.show_window),
             ("Float Mode", self.main_window.toggle_float_mode),
+        ]
+        if hasattr(self.main_window, "open_firewall"):
+            actions.append(("Firewall", self.main_window.open_firewall))
+        actions.extend([
             ("Data Usage", self.main_window.open_data_usage),
             ("Settings", self.main_window.open_settings),
             ("Test Network", self.main_window.test_network),
             ("Exit", self.quit_application),
-        ]
+        ])
 
         for text, callback in actions:
             action = QAction(text, self.main_window)

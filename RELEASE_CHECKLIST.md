@@ -12,25 +12,26 @@
 - [x] Packaged (`sys.frozen`) builds never launch dev VNC/noVNC processes (`scripts/dev_server.sh` binds `x11vnc` to `127.0.0.1` only)
 - [x] Main app icon (`speedview.ico`, `speedview.png`, `speedview.icns`, `speedview_icon.svg`) applied across `QApplication`, `MainWindow`, dialogs, executables, Inno Setup, and shortcuts
 - [x] One-click **Create Desktop Shortcut** button in Settings + automatic Desktop / Start Menu shortcuts during GUI & Inno Setup installation
-- [x] Main frameless SVG speedometer displays real-time monotonic throughput, cogwheel gear settings button, and live TCP latency (`#pingBadge`, `TCP LAT`)
+- [x] Main frameless SVG speedometer displays real-time monotonic throughput, cogwheel gear settings button, `FIREWALL` button (replacing visible `FLOAT` button while preserving `Ctrl+F` / Float mode), and live TCP latency (`#pingBadge`, `TCP LAT`)
+- [x] Application Firewall widget (`Ctrl+Shift+F`) discovers desktop apps by canonical executable path and manages only SpeedView-owned Windows Defender Firewall rules (`Allow`, `Disable` block rule, `Reset`) with UAC elevation & precedence notices
 - [x] About & Update dialogs always show features and changelogs across **all released versions**
-- [x] System tray integration works (`Show`, `Float Mode`, `Data Usage`, `Settings`, `Test Network`, `Exit`) with `close_to_tray` support and tray-unavailable UI fallback
+- [x] System tray integration works (`Show`, `Float Mode`, `Firewall`, `Data Usage`, `Settings`, `Test Network`, `Exit`) with `close_to_tray` support and tray-unavailable UI fallback
 - [x] Settings dialog enforces validation, schema migration, atomic `0o600` persistence, and OS `start_on_startup` sync
 - [x] Transparent compact corner Float widget (`136x40`) shows signal + speed only and anchors in the bottom-right corner on popup
-- [x] Closing Main / Data Usage / Network Test opens Float gadget when `close_to_tray` is active; closing Float minimizes to tray in background
+- [x] Closing Main / Data Usage / Network Test opens Float gadget when `close_to_tray` is active; closing Float minimizes to tray in background; closing Firewall leaves monitoring open
 - [x] Live HTTP test-file speed test streams real-time download & upload metrics (`measure_file_speed`) with partial-result reporting if upload fails
-- [x] Data Usage SVG window opens and displays **Estimated** `App | Data | Date` for Daily and Monthly views backed by SQLite (`0o600`, `RESET` confirmation prompt)
+- [x] Data Usage SVG window opens and displays **Estimated** `App | Data | Date` for Daily and Monthly views backed by SQLite (`0o600`, `RESET` confirmation prompt) alongside **Upload / Outbound** per-app QoS throttling (explicitly marking Download/Inbound unsupported)
 
 ## 3. Error & Security Handling
 - [x] App handles disconnected interfaces, offline endpoints, and failed speed tests without aggregate metric misattribution or UI freezes
 - [x] Background GitHub Release updater enforces HTTPS + trusted host allowlists, per-hop redirect validation, Ed25519 signature + SHA-256 verification before extraction, ZIP quota guards, and transactional swap with `.bak` rollback
-- [x] GUI Installer/Uninstaller validates paths against root/system directories, terminates only install-directory processes, and writes `.speedview-manifest.json`
+- [x] GUI Installer/Uninstaller validates paths against root/system directories, terminates only install-directory processes, cleans up SpeedView-owned firewall/QoS policies on uninstall, and writes `.speedview-manifest.json`
 - [x] Single-instance OS lock prevents duplicate background daemons (`check_single_instance` / `release_single_instance`)
 
 ## 4. Persistence
 - [x] Settings persist across sessions atomically in `network_speed_meter.conf` (`0o600`)
 - [x] Release history persists offline in `releases_cache.json`
-- [x] Daily and monthly traffic data persists in `data_usage.db` (`0o600`, schema v2)
+- [x] Daily and monthly traffic data persists in `data_usage.db` (`0o600`, schema v2) and QoS bandwidth policies persist atomically in `bandwidth_policies.json` (`0o600`)
 
 ## 5. Testing & CI
 - [x] Bytecode check (`python -m compileall -q main.py installer.py speedview tests`) passes cleanly

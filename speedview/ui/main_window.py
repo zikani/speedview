@@ -23,6 +23,7 @@ from speedview.ui.resources.svg_templates import MAIN_SVG_TEMPLATE
 from speedview.ui.settings_dialog import SettingsDialog
 from speedview.ui.system_tray import SystemTray
 from speedview.ui.floating_window import FloatingWindow
+from speedview.ui.firewall_window import FirewallWindow
 from speedview.ui.test_network_dialog import TestNetworkDialog
 from speedview.ui.data_usage_dialog import DataUsageDialog
 from speedview.utils.svg_utils import (
@@ -53,6 +54,7 @@ class MainWindow(QWidget):
         )
         self.data_usage_tracker = data_usage_tracker or DataUsageTracker()
         self.floating_window = None
+        self._firewall_window = None
         self._test_dialog = None
         self._usage_dialog = None
         self.tray = None
@@ -153,6 +155,7 @@ class MainWindow(QWidget):
         QShortcut(QKeySequence("Ctrl+S"), self, self.open_settings)
         QShortcut(QKeySequence("Ctrl+T"), self, self.test_network)
         QShortcut(QKeySequence("Ctrl+F"), self, self.toggle_float_mode)
+        QShortcut(QKeySequence("Ctrl+Shift+F"), self, self.open_firewall)
         QShortcut(QKeySequence("Ctrl+U"), self, self.open_data_usage)
         QShortcut(QKeySequence("Ctrl+H"), self, self.open_data_usage)
         QShortcut(QKeySequence("Esc"), self, self.hide_if_floating)
@@ -355,9 +358,9 @@ class MainWindow(QWidget):
         # Settings icon (450, 80) r=20
         elif ((svg_x - 450) ** 2 + (svg_y - 80) ** 2) <= 400:
             self.open_settings()
-        # Float button (50..150, 400..440)
+        # Firewall button (50..150, 400..440)
         elif 50 <= svg_x <= 150 and 400 <= svg_y <= 440:
-            self.toggle_float_mode()
+            self.open_firewall()
         # Usage button (350..450, 400..440) -> open Data Usage & close MainWindow
         elif 350 <= svg_x <= 450 and 400 <= svg_y <= 440:
             self.open_data_usage(close_main=True)
@@ -398,6 +401,19 @@ class MainWindow(QWidget):
         self.update_display()
         if self.floating_window is not None:
             self.floating_window.update_display()
+
+    def open_firewall(self):
+        """Open or focus the dedicated Firewall Control widget without duplicates."""
+        if self._is_alive(self._firewall_window):
+            self._firewall_window.refresh_apps()
+            self._firewall_window.show()
+            self._firewall_window.raise_()
+            self._firewall_window.activateWindow()
+            return
+        self._firewall_window = FirewallWindow(parent=None)
+        self._firewall_window.show()
+        self._firewall_window.raise_()
+        self._firewall_window.activateWindow()
 
     def open_data_usage(self, close_main=False):
         """Open the SVG Data Usage window showing App | Data | Date and Daily/Monthly totals."""
@@ -658,6 +674,8 @@ class MainWindow(QWidget):
             self.tray.hide()
         if self._is_alive(self.floating_window):
             self.floating_window.close()
+        if self._is_alive(self._firewall_window):
+            self._firewall_window.close()
         if self._is_alive(self._usage_dialog):
             self._usage_dialog.close()
         if self._is_alive(self._test_dialog):

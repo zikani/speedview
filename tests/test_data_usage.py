@@ -153,6 +153,109 @@ class TestDataUsageTracker(unittest.TestCase):
             dlg.deleteLater()
             tracker.close()
 
+    def test_dialog_bandwidth_controls_selection_validation_and_confirmation(self):
+        from speedview.models.bandwidth_policy import BandwidthPolicy, BandwidthPolicyStore
+        from speedview.models.firewall_app import ApplicationIdentity, BandwidthPolicyState
+        from speedview.services.bandwidth_limit_service import BandwidthCapability, BandwidthLimitService
+
+        class _StubFw:
+            def discover_installed_apps(self):
+                return [
+                    ApplicationIdentity(
+                        display_name="zero_usage_app",
+                        executable_path="C:\\Apps\\zero.exe",
+                        discovery_source="active_network",
+                    )
+                ]
+
+        class _StubBw(BandwidthLimitService):
+            def __init__(self, store_file):
+                super().__init__(
+                    store=BandwidthPolicyStore(store_file=store_file),
+                    platform_name="Windows",
+                    path_exists_fn=lambda p: p in ("C:\\Apps\\browser.exe", "C:\\Apps\\zero.exe"),
+                )
+                self.applied = []
+
+            def probe_capabilities(self):
+                return BandwidthCapability(
+                    supported=True,
+                    outbound_supported=True,
+                    inbound_supported=False,
+                    requires_elevation=True,
+                    reason="Upload / Outbound per-app throttling available.",
+                )
+
+            def reconcile_policies(self):
+                return self.store.all()
+
+            def apply_limit(self, executable_path, display_name, limit_value, limit_unit="Mbps"):
+                pol = BandwidthPolicy.create(
+                    executable_path=executable_path,
+                    display_name=display_name,
+                    limit_value=limit_value,
+                    limit_unit=limit_unit,
+                    state=BandwidthPolicyState.ACTIVE,
+                )
+                self.store.upsert(pol)
+                self.applied.append(pol)
+                return pol
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tracker = DataUsageTracker(db_path=os.path.join(tmpdir, "usage.db"))
+            conns = [
+                SimpleNamespace(pid=101, status="ESTABLISHED", laddr=SimpleNamespace(ip="192.168.1.5"), raddr=SimpleNamespace(ip="1.1.1.1"))
+            ]
+            with patch("speedview.models.data_usage.psutil.net_connections", return_value=conns), \
+                 patch("speedview.models.data_usage.psutil.Process", return_value=SimpleNamespace(name=lambda: "browser", exe=lambda: "C:\\Apps\\browser.exe")):
+                tracker.record_traffic(2048, 512)
+
+            bw_svc = _StubBw(os.path.join(tmpdir, "bw.json"))
+            dlg = DataUsageDialog(tracker=tracker, bandwidth_service=bw_svc, firewall_service=_StubFw(), auto_sync=False)
+            cap = bw_svc.probe_capabilities()
+            dlg._on_sync_completed(cap, [], _StubFw().discover_installed_apps(), "")
+
+            # Both tracked app ("browser") and 0-usage discovered app ("zero_usage_app") are selectable
+            combo_items = [dlg.app_combo.itemText(i) for i in range(dlg.app_combo.count())]
+            self.assertTrue(any("browser" in item for item in combo_items))
+            self.assertTrue(any("zero_usage_app" in item for item in combo_items))
+            self.assertIn("inbound", dlg.disclaimer_label.text().lower())
+            self.assertIn("Estimated", DATA_USAGE_SVG_TEMPLATE)
+
+            # Invalid limits (0, negative, NaN, inf) must be rejected cleanly
+            self.assertTrue(dlg.select_app_by_name("zero_usage_app"))
+            for bad_input in ("0", "-5", "NaN", "inf", "abc"):
+                dlg.limit_input.setText(bad_input)
+                dlg.apply_selected_limit()
+                self.assertEqual(bw_svc.applied, [])
+
+            # Confirmation No cancels without applying
+            dlg.limit_input.setText("2.5")
+            dlg.unit_combo.setCurrentText("Mbps")
+            with patch("speedview.ui.data_usage_dialog.QMessageBox.question", return_value=QMessageBox.No):
+                dlg.apply_selected_limit()
+            self.assertEqual(bw_svc.applied, [])
+
+            # Confirmation Yes triggers async apply and verifies ACTIVE badge
+            with patch("speedview.ui.data_usage_dialog.QMessageBox.question", return_value=QMessageBox.Yes):
+                dlg.apply_selected_limit()
+            if dlg._action_worker:
+                dlg._action_worker.wait(2000)
+            for _ in range(20):
+                self._app.processEvents()
+
+            self.assertEqual(len(bw_svc.applied), 1)
+            self.assertEqual(dlg.policy_status_badge.text(), BandwidthPolicyState.ACTIVE.value)
+
+            # Usage tracking continues working independently of policy enforcement
+            tracker.record_traffic(512, 512)
+            total_now, _ = tracker.get_daily_usage()
+            self.assertEqual(total_now, 3584)
+
+            dlg.close()
+            dlg.deleteLater()
+            tracker.close()
+
 
 if __name__ == "__main__":
     unittest.main()

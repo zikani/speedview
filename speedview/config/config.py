@@ -159,6 +159,7 @@ CONFIG_DIR = os.path.join(_CONFIG_BASE_DIR, "NetworkSpeedMeter")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "network_speed_meter.conf")
 RELEASES_CACHE_FILE = os.path.join(CONFIG_DIR, "releases_cache.json")
 DATA_USAGE_DB_FILE = os.path.join(CONFIG_DIR, "data_usage.db")
+BANDWIDTH_POLICIES_FILE = os.path.join(CONFIG_DIR, "bandwidth_policies.json")
 UPDATE_DIAGNOSTIC_LOG = os.path.join(CONFIG_DIR, "updater.log")
 TEMP_SVG_FILE = "temp_speedometer.svg"
 

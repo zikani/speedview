@@ -75,12 +75,59 @@ class TestMainWindowButtons(unittest.TestCase):
             self.window = None
 
     def test_svg_buttons_exist(self):
-        # Just ensure the SVG loads and widget is present
         self.assertIsNotNone(self.window.svg_widget)
+
     def test_update_display_runs(self):
-        # Should not raise
         self.window.update_display()
-    # More UI interaction tests would require QTest and event simulation
+
+    def test_firewall_button_replaces_float_region_and_preserves_other_hit_targets(self):
+        from PyQt5.QtCore import QPoint, Qt
+        from PyQt5.QtGui import QMouseEvent
+
+        def _click_at(svg_x, svg_y):
+            w = max(1, self.window.svg_widget.width())
+            h = max(1, self.window.svg_widget.height())
+            ev = QMouseEvent(
+                QMouseEvent.MouseButtonPress,
+                QPoint(int(svg_x * w / 500.0), int(svg_y * h / 500.0)),
+                Qt.LeftButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            self.window.handle_svg_click(ev)
+
+        with patch("speedview.ui.firewall_window.FirewallWindow.refresh_apps"):
+            # Former Float slot (x=100, y=420) must open Firewall and NOT open Float
+            _click_at(100, 420)
+            self.assertIsNotNone(self.window._firewall_window)
+            self.assertIsNone(self.window.floating_window)
+            self.window._firewall_window.close()
+
+        with patch.object(self.window, "test_network") as mock_test, \
+             patch.object(self.window, "open_settings") as mock_settings, \
+             patch.object(self.window, "open_data_usage") as mock_usage, \
+             patch.object(self.window, "minimize_to_tray") as mock_min:
+            _click_at(250, 420)
+            mock_test.assert_called_once()
+            _click_at(450, 80)
+            mock_settings.assert_called_once()
+            _click_at(400, 420)
+            mock_usage.assert_called_once_with(close_main=True)
+            _click_at(442, 24)
+            mock_min.assert_called_once()
+
+        # Scaling MainWindow proportionally keeps hit regions accurate
+        self.window.setFixedSize(250, 250)
+        self.window.svg_widget.resize(250, 250)
+        with patch.object(self.window, "open_firewall") as mock_fw:
+            _click_at(100, 420)
+            mock_fw.assert_called_once()
+
+        # Retained Float mode still works through toggle_float_mode()
+        self.window.toggle_float_mode(force=True)
+        self.assertIsNotNone(self.window.floating_window)
+        self.window.floating_window.close()
+
 
 if __name__ == '__main__':
     unittest.main()

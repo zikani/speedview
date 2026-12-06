@@ -7,6 +7,7 @@ import threading
 import psutil
 
 from speedview.config.config import DATA_USAGE_DB_FILE
+from speedview.models.firewall_app import canonicalize_executable_path
 
 
 def format_bytes(num_bytes):
@@ -106,15 +107,20 @@ class DataUsageTracker:
                     bytes_recv INTEGER NOT NULL DEFAULT 0,
                     bytes_sent INTEGER NOT NULL DEFAULT 0,
                     attribution_method TEXT NOT NULL DEFAULT 'estimated_socket_count',
+                    executable_path TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (date, app_name)
                 )
                 """
             )
-            # Migrate v1 tables missing attribution_method cleanly
+            # Migrate older tables missing attribution_method or executable_path cleanly
             cols = {row[1] for row in conn.execute("PRAGMA table_info(app_usage)").fetchall()}
             if "attribution_method" not in cols:
                 conn.execute(
                     "ALTER TABLE app_usage ADD COLUMN attribution_method TEXT NOT NULL DEFAULT 'estimated_socket_count'"
+                )
+            if "executable_path" not in cols:
+                conn.execute(
+                    "ALTER TABLE app_usage ADD COLUMN executable_path TEXT NOT NULL DEFAULT ''"
                 )
 
             conn.execute(
@@ -130,14 +136,20 @@ class DataUsageTracker:
 
     def _get_active_network_apps(self):
         """Return {app_name: socket_weight} for processes currently holding non-loopback inet sockets."""
+        weights, _paths = self._get_active_network_apps_with_paths()
+        return weights
+
+    def _get_active_network_apps_with_paths(self):
+        """Return ({app_name: socket_weight}, {app_name: canonical_exe_path}) for non-loopback inet sockets."""
         weights = {}
+        exe_paths = {}
         try:
             conns = psutil.net_connections(kind="inet")
         except Exception as e:
             logging.debug("Could not inspect net_connections: %s", e)
-            return weights
+            return weights, exe_paths
 
-        pid_names = {}
+        pid_info = {}
         for conn in conns:
             if not conn.pid:
                 continue
@@ -151,17 +163,28 @@ class DataUsageTracker:
             if not conn.raddr and (laddr_ip.startswith("127.") or laddr_ip == "::1"):
                 continue
 
-            if conn.pid not in pid_names:
+            if conn.pid not in pid_info:
                 try:
-                    pid_names[conn.pid] = psutil.Process(conn.pid).name()
+                    proc = psutil.Process(conn.pid)
+                    proc_name = proc.name()
+                    proc_exe = None
+                    exe_fn = getattr(proc, "exe", None)
+                    if callable(exe_fn):
+                        try:
+                            proc_exe = canonicalize_executable_path(exe_fn())
+                        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                            proc_exe = None
+                    pid_info[conn.pid] = (proc_name, proc_exe)
                 except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                    pid_names[conn.pid] = None
+                    pid_info[conn.pid] = (None, None)
 
-            name = pid_names[conn.pid]
+            name, canon_exe = pid_info[conn.pid]
             if name:
                 weights[name] = weights.get(name, 0) + 1
+                if canon_exe and name not in exe_paths:
+                    exe_paths[name] = canon_exe
 
-        return weights
+        return weights, exe_paths
 
     def record_traffic(self, delta_recv, delta_sent, now=None):
         """Estimate per-app share of interface byte deltas by active socket weight and persist to SQLite."""
@@ -174,7 +197,7 @@ class DataUsageTracker:
         date_str = dt.strftime("%Y-%m-%d")
         month_str = dt.strftime("%Y-%m")
 
-        app_weights = self._get_active_network_apps()
+        app_weights, app_paths = self._get_active_network_apps_with_paths()
         if not app_weights:
             app_weights = {"System / Network": 1}
 
@@ -193,7 +216,17 @@ class DataUsageTracker:
                 rem_recv -= r
                 rem_sent -= s
             if r > 0 or s > 0:
-                allocations.append((date_str, month_str, app_name, r, s, self.ATTRIBUTION_METHOD))
+                allocations.append(
+                    (
+                        date_str,
+                        month_str,
+                        app_name,
+                        r,
+                        s,
+                        self.ATTRIBUTION_METHOD,
+                        app_paths.get(app_name, "") or "",
+                    )
+                )
 
         if not allocations:
             return
@@ -202,12 +235,16 @@ class DataUsageTracker:
             conn = self._get_conn()
             conn.executemany(
                 """
-                INSERT INTO app_usage (date, month, app_name, bytes_recv, bytes_sent, attribution_method)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO app_usage (date, month, app_name, bytes_recv, bytes_sent, attribution_method, executable_path)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(date, app_name) DO UPDATE SET
                     bytes_recv = bytes_recv + excluded.bytes_recv,
                     bytes_sent = bytes_sent + excluded.bytes_sent,
-                    attribution_method = excluded.attribution_method
+                    attribution_method = excluded.attribution_method,
+                    executable_path = CASE
+                        WHEN excluded.executable_path != '' THEN excluded.executable_path
+                        ELSE app_usage.executable_path
+                    END
                 """,
                 allocations,
             )
@@ -223,7 +260,7 @@ class DataUsageTracker:
             conn = self._get_conn()
             cur = conn.execute(
                 """
-                SELECT app_name, bytes_recv, bytes_sent, (bytes_recv + bytes_sent) AS total_bytes, date, attribution_method
+                SELECT app_name, bytes_recv, bytes_sent, (bytes_recv + bytes_sent) AS total_bytes, date, attribution_method, executable_path
                 FROM app_usage
                 WHERE date = ?
                 ORDER BY total_bytes DESC
@@ -238,6 +275,7 @@ class DataUsageTracker:
                     "bytes": row[3],
                     "date": row[4],
                     "attribution_method": row[5],
+                    "executable_path": row[6] or None,
                     "estimated": True,
                 }
                 for row in cur.fetchall()
@@ -260,7 +298,8 @@ class DataUsageTracker:
                        SUM(bytes_sent) AS sent_sum,
                        SUM(bytes_recv + bytes_sent) AS total_bytes,
                        MAX(date) AS latest_date,
-                       MAX(attribution_method) AS attribution_method
+                       MAX(attribution_method) AS attribution_method,
+                       MAX(executable_path) AS executable_path
                 FROM app_usage
                 WHERE month = ?
                 GROUP BY app_name
@@ -276,6 +315,7 @@ class DataUsageTracker:
                     "bytes": row[3],
                     "date": row[4],
                     "attribution_method": row[5],
+                    "executable_path": row[6] or None,
                     "estimated": True,
                 }
                 for row in cur.fetchall()
