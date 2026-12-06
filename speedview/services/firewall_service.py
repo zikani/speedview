@@ -16,231 +16,18 @@ from speedview.models.firewall_app import (
     is_windows_style_path,
     merge_application_records,
 )
+from speedview.platform.windows.com_runtime import ServiceUnavailableError, WindowsProviderError
+from speedview.platform.windows.firewall_com_provider import (
+    SPEEDVIEW_FIREWALL_GROUP,
+    WindowsFirewallComProvider,
+)
 from speedview.services.win_ops import (
     InvalidExecutableError,
-    ServiceUnavailableError,
-    SpeedViewSecurityOpsError,
-    run_powershell_json,
     validate_existing_executable,
 )
 
 
 logger = logging.getLogger(__name__)
-
-SPEEDVIEW_FIREWALL_GROUP = "SpeedView Network Monitor"
-
-
-_DISCOVER_WINDOWS_APPS_PS = r"""
-$items = New-Object System.Collections.Generic.List[object]
-
-# 1. Start Menu shortcuts (.lnk)
-$startDirs = @(
-    [Environment]::GetFolderPath('CommonPrograms'),
-    [Environment]::GetFolderPath('Programs')
-) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
-
-$shell = $null
-try { $shell = New-Object -ComObject WScript.Shell } catch { $shell = $null }
-
-if ($null -ne $shell) {
-    foreach ($root in $startDirs) {
-        Get-ChildItem -LiteralPath $root -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            try {
-                $sc = $shell.CreateShortcut($_.FullName)
-                $target = [string]$sc.TargetPath
-                $display = [System.IO.Path]::GetFileNameWithoutExtension($_.Name)
-                $iconLoc = [string]$sc.IconLocation
-                $items.Add([pscustomobject]@{
-                    display_name = $display
-                    executable_path = $target
-                    raw_path = $target
-                    icon_path = ($iconLoc -split ',')[0].Trim('"')
-                    publisher = $null
-                    discovery_source = 'start_menu'
-                })
-            } catch {}
-        }
-    }
-}
-
-# 2. Installed desktop applications (Uninstall Registry)
-$regPaths = @(
-    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-)
-foreach ($rp in $regPaths) {
-    Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue | ForEach-Object {
-        $name = [string]$_.DisplayName
-        if ([string]::IsNullOrWhiteSpace($name)) { return }
-        if ($_.SystemComponent -eq 1 -or $_.ParentKeyName) { return }
-
-        $candidate = ''
-        $icon = [string]$_.DisplayIcon
-        if (-not [string]::IsNullOrWhiteSpace($icon)) {
-            $iconClean = ($icon -split ',')[0].Trim().Trim('"')
-            if ($iconClean -match '\.exe$') { $candidate = $iconClean }
-        }
-        if ([string]::IsNullOrWhiteSpace($candidate) -and -not [string]::IsNullOrWhiteSpace([string]$_.InstallLocation)) {
-            $loc = [string]$_.InstallLocation
-            $loc = $loc.Trim().Trim('"')
-            if (Test-Path -LiteralPath $loc -PathType Container) {
-                $exes = @(Get-ChildItem -LiteralPath $loc -Filter '*.exe' -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -notmatch '^(unins\d+|uninstall|setup|update|crashpad|elevate).*\.exe$' } |
-                    Select-Object -First 3)
-                if ($exes.Count -eq 1) {
-                    $candidate = $exes[0].FullName
-                } else {
-                    $exact = $exes | Where-Object { $_.BaseName -eq $name } | Select-Object -First 1
-                    if ($null -ne $exact) { $candidate = $exact.FullName }
-                }
-            }
-        }
-        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
-            $items.Add([pscustomobject]@{
-                display_name = $name.Trim()
-                executable_path = $candidate
-                raw_path = $candidate
-                icon_path = $candidate
-                publisher = ([string]$_.Publisher).Trim()
-                discovery_source = 'registry'
-            })
-        }
-    }
-}
-
-@{ ok = $true; apps = @($items) } | ConvertTo-Json -Depth 4 -Compress
-"""
-
-
-_QUERY_FIREWALL_RULES_PS = r"""
-$svc = Get-Service -Name 'MpsSvc' -ErrorAction SilentlyContinue
-if ($null -eq $svc -or $svc.Status -ne 'Running') {
-    @{ ok = $false; unavailable = $true; error = 'Windows Defender Firewall service (MpsSvc) is not running.' } | ConvertTo-Json -Compress
-    exit 0
-}
-
-$rules = @(Get-NetFirewallRule -All -ErrorAction SilentlyContinue)
-$filters = @{}
-Get-NetFirewallApplicationFilter -All -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.InstanceID) { $filters[$_.InstanceID] = [string]$_.Program }
-}
-
-$out = New-Object System.Collections.Generic.List[object]
-foreach ($r in $rules) {
-    $prog = $filters[$r.Name]
-    if ([string]::IsNullOrWhiteSpace($prog) -and $r.Name -notlike 'SpeedView_App_*') {
-        continue
-    }
-    $out.Add([pscustomobject]@{
-        name = [string]$r.Name
-        display_name = [string]$r.DisplayName
-        group = [string]$r.Group
-        display_group = [string]$r.DisplayGroup
-        enabled = ($r.Enabled -eq 1 -or [string]$r.Enabled -eq 'True')
-        direction = [string]$r.Direction
-        action = [string]$r.Action
-        profile = [string]$r.Profile
-        program = [string]$prog
-    })
-}
-
-@{ ok = $true; service_running = $true; rules = @($out) } | ConvertTo-Json -Depth 4 -Compress
-"""
-
-
-_APPLY_APP_RULE_PS = r"""
-$res = @{ ok = $true }
-try {
-    $svc = Get-Service -Name 'MpsSvc' -ErrorAction SilentlyContinue
-    if ($null -eq $svc -or $svc.Status -ne 'Running') {
-        throw 'Windows Defender Firewall service (MpsSvc) is not running.'
-    }
-    $exe = [string]$SpeedViewPayload.executable_path
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-        throw "Executable does not exist: $exe"
-    }
-    $action = [string]$SpeedViewPayload.action
-    if ($action -notin @('Allow', 'Block')) {
-        throw "Invalid firewall action: $action"
-    }
-    $group = [string]$SpeedViewPayload.group
-    $prefix = [string]$SpeedViewPayload.rule_prefix
-    $label = [string]$SpeedViewPayload.display_name
-    if ([string]::IsNullOrWhiteSpace($label)) {
-        $label = [System.IO.Path]::GetFileNameWithoutExtension($exe)
-    }
-
-    foreach ($suffixDir in @(@('IN', 'Inbound'), @('OUT', 'Outbound'))) {
-        $ruleName = "${prefix}_$($suffixDir[0])"
-        $dir = $suffixDir[1]
-        $disp = "SpeedView ($action): $label [$dir]"
-        $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
-        if ($null -ne $existing) {
-            Set-NetFirewallRule -Name $ruleName -NewDisplayName $disp -Enabled True -Direction $dir -Action $action -Program $exe -Profile Any | Out-Null
-        } else {
-            New-NetFirewallRule -Name $ruleName -DisplayName $disp -Group $group -Enabled True -Direction $dir -Action $action -Program $exe -Profile Any -EdgeTraversalPolicy DeferToUser | Out-Null
-        }
-    }
-} catch {
-    $res = @{ ok = $false; error = $_.Exception.Message }
-}
-$json = $res | ConvertTo-Json -Compress
-if ($SpeedViewPayload.output_file) {
-    Set-Content -LiteralPath $SpeedViewPayload.output_file -Value $json -Encoding UTF8
-} else {
-    Write-Output $json
-}
-if (-not $res.ok) { exit 1 }
-"""
-
-
-_REMOVE_APP_RULE_PS = r"""
-$res = @{ ok = $true }
-try {
-    $prefix = [string]$SpeedViewPayload.rule_prefix
-    foreach ($suffix in @('IN', 'OUT')) {
-        $ruleName = "${prefix}_${suffix}"
-        $existing = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
-        if ($null -ne $existing) {
-            Remove-NetFirewallRule -Name $ruleName -ErrorAction Stop | Out-Null
-        }
-    }
-} catch {
-    $res = @{ ok = $false; error = $_.Exception.Message }
-}
-$json = $res | ConvertTo-Json -Compress
-if ($SpeedViewPayload.output_file) {
-    Set-Content -LiteralPath $SpeedViewPayload.output_file -Value $json -Encoding UTF8
-} else {
-    Write-Output $json
-}
-if (-not $res.ok) { exit 1 }
-"""
-
-
-_CLEANUP_ALL_RULES_PS = r"""
-$res = @{ ok = $true; removed = 0 }
-try {
-    $group = [string]$SpeedViewPayload.group
-    $rules = @(Get-NetFirewallRule -All -ErrorAction SilentlyContinue | Where-Object {
-        $_.Group -eq $group -or $_.Name -like 'SpeedView_App_*'
-    })
-    foreach ($r in $rules) {
-        Remove-NetFirewallRule -Name $r.Name -ErrorAction Stop | Out-Null
-        $res.removed = [int]$res.removed + 1
-    }
-} catch {
-    $res = @{ ok = $false; error = $_.Exception.Message }
-}
-$json = $res | ConvertTo-Json -Compress
-if ($SpeedViewPayload.output_file) {
-    Set-Content -LiteralPath $SpeedViewPayload.output_file -Value $json -Encoding UTF8
-} else {
-    Write-Output $json
-}
-if (-not $res.ok) { exit 1 }
-"""
 
 
 def _extract_icon_or_exe(raw_val: Optional[str]) -> Optional[str]:
@@ -262,21 +49,22 @@ def _friendly_name_from_exe(exe_path: Optional[str], fallback: str = "") -> str:
 
 
 class FirewallService:
-    """Service layer managing desktop app discovery and SpeedView-owned Windows Defender Firewall rules."""
+    """Service layer managing desktop app discovery and SpeedView-owned Windows Defender Firewall rules via COM."""
 
     def __init__(
         self,
-        ps_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+        provider: Optional[WindowsFirewallComProvider] = None,
         platform_name: Optional[str] = None,
         path_exists_fn: Optional[Callable[[str], bool]] = None,
         net_connections_fn: Optional[Callable[..., List[Any]]] = None,
         process_factory: Optional[Callable[[int], Any]] = None,
     ):
-        self._ps_runner = ps_runner or run_powershell_json
-        self._platform = platform_name or platform.system()
+        self._platform = platform_name or (provider._platform if provider is not None else platform.system())
+        self.provider = provider or WindowsFirewallComProvider(platform_name=self._platform)
         self._path_exists_fn = path_exists_fn or os.path.isfile
         self._net_connections_fn = net_connections_fn or psutil.net_connections
         self._process_factory = process_factory or psutil.Process
+        self.last_profile_summary: str = ""
 
     @property
     def is_windows(self) -> bool:
@@ -327,12 +115,11 @@ class FirewallService:
         if not self.is_windows:
             return []
         try:
-            resp = self._ps_runner(_DISCOVER_WINDOWS_APPS_PS, payload={}, timeout=20.0, elevated=False)
+            raw_apps = self.provider.discover_installed_apps()
         except Exception as exc:
             logger.warning("Windows app discovery failed: %s", exc)
             return []
 
-        raw_apps = resp.get("apps") or []
         results: List[ApplicationIdentity] = []
         for entry in raw_apps:
             if not isinstance(entry, dict):
@@ -340,7 +127,6 @@ class FirewallService:
             raw_path = entry.get("executable_path") or entry.get("raw_path")
             canon = canonicalize_executable_path(raw_path)
             if canon and not self._path_exists_fn(canon):
-                # File disappeared from disk; still flag as unresolved if it was referenced
                 canon = None
             display = str(entry.get("display_name") or _friendly_name_from_exe(canon)).strip()
             if not display:
@@ -367,24 +153,24 @@ class FirewallService:
 
     def query_firewall_rules(self) -> Tuple[bool, List[dict], Optional[str]]:
         """
-        Freshly query Windows Defender Firewall rules.
-        Returns (service_available, rule_dicts, error_message).
+        Freshly query Windows Defender Firewall policy & rules via COM provider.
+        Returns (service_available, rule_dicts, status_or_error_message).
         """
         if not self.is_windows:
-            return False, [], "Windows Defender Firewall management requires Windows 10/11."
+            msg = "Windows Defender Firewall management requires Windows 10/11."
+            self.last_profile_summary = msg
+            return False, [], msg
 
         try:
-            resp = self._ps_runner(_QUERY_FIREWALL_RULES_PS, payload={}, timeout=15.0, elevated=False)
-        except ServiceUnavailableError as exc:
+            status = self.provider.get_firewall_status()
+            self.last_profile_summary = status.summary
+            if not status.service_running:
+                return False, [], status.summary or "Windows Defender Firewall service (MpsSvc) is unavailable."
+            rules = self.provider.list_rules()
+            return True, [r for r in rules if isinstance(r, dict)], status.summary
+        except WindowsProviderError as exc:
+            self.last_profile_summary = str(exc)
             return False, [], str(exc)
-        except SpeedViewSecurityOpsError as exc:
-            return False, [], str(exc)
-
-        if resp.get("unavailable") or resp.get("ok") is False:
-            return False, [], str(resp.get("error") or "Windows Defender Firewall service is unavailable.")
-
-        rules = resp.get("rules") or []
-        return True, [r for r in rules if isinstance(r, dict)], None
 
     @staticmethod
     def _is_speedview_rule(rule: dict) -> bool:
@@ -400,20 +186,11 @@ class FirewallService:
     @staticmethod
     def _normalize_action(raw_action: Any) -> str:
         val = str(raw_action or "").strip().lower()
-        if val in ("allow", "2"):
+        if val in ("allow", "1"):
             return "Allow"
-        if val in ("block", "4"):
+        if val in ("block", "0"):
             return "Block"
         return str(raw_action or "")
-
-    @staticmethod
-    def _normalize_direction(raw_dir: Any) -> str:
-        val = str(raw_dir or "").strip().lower()
-        if val in ("inbound", "in", "1"):
-            return "Inbound"
-        if val in ("outbound", "out", "2"):
-            return "Outbound"
-        return str(raw_dir or "")
 
     def _apply_rules_to_apps(
         self,
@@ -425,8 +202,7 @@ class FirewallService:
         external_by_key: Dict[str, List[dict]] = {}
 
         for rule in rules:
-            is_sv = self._is_speedview_rule(rule)
-            if is_sv:
+            if self._is_speedview_rule(rule):
                 name = str(rule.get("name") or "")
                 prefix = re.sub(r"_(IN|OUT)$", "", name)
                 speedview_by_prefix.setdefault(prefix, []).append(rule)
@@ -448,7 +224,6 @@ class FirewallService:
             key = app.identity_key
             prefix = build_app_rule_prefix(app.executable_path)
 
-            # Match SpeedView rules primarily by canonical prefix, fallback by canonical program path
             sv_rules = list(speedview_by_prefix.get(prefix, []))
             if not sv_rules:
                 for cand_rules in speedview_by_prefix.values():
@@ -484,12 +259,12 @@ class FirewallService:
     def refresh_apps(self) -> Tuple[List[ApplicationIdentity], bool, Optional[str]]:
         """Discover apps and annotate them with fresh OS firewall state. Returns (apps, fw_available, note)."""
         apps = self.discover_installed_apps()
-        service_available, rules, err_msg = self.query_firewall_rules()
+        service_available, rules, note = self.query_firewall_rules()
         self._apply_rules_to_apps(apps, rules, service_available)
-        return apps, service_available, err_msg
+        return apps, service_available, note
 
     def _verify_app_state(self, canon_exe: str) -> ApplicationIdentity:
-        """Perform a fresh OS query to confirm exact rule state for canon_exe (never optimistic)."""
+        """Perform a fresh COM OS query to confirm exact rule state for canon_exe (never optimistic)."""
         service_available, rules, err_msg = self.query_firewall_rules()
         if not service_available:
             raise ServiceUnavailableError(err_msg or "Windows Defender Firewall service is unavailable.")
@@ -510,20 +285,19 @@ class FirewallService:
             raise ServiceUnavailableError("Windows Defender Firewall rules can only be changed on Windows.")
 
         prefix = build_app_rule_prefix(canon)
-        payload = {
-            "executable_path": canon,
-            "display_name": (display_name or _friendly_name_from_exe(canon)).strip(),
-            "action": action,
-            "group": SPEEDVIEW_FIREWALL_GROUP,
-            "rule_prefix": prefix,
-        }
-        self._ps_runner(_APPLY_APP_RULE_PS, payload=payload, timeout=30.0, elevated=True)
+        label = (display_name or _friendly_name_from_exe(canon)).strip()
+        self.provider.upsert_app_rules(
+            executable_path=canon,
+            display_name=label,
+            rule_prefix=prefix,
+            action=action,
+        )
 
         verified = self._verify_app_state(canon)
         expected = FirewallRuleState.ALLOWED if action == "Allow" else FirewallRuleState.BLOCKED
         if verified.firewall_state != expected:
-            raise SpeedViewSecurityOpsError(
-                f"Windows Firewall did not confirm {expected.value} rule for {canon}."
+            raise WindowsProviderError(
+                f"Windows Firewall COM query did not confirm {expected.value} rule for {canon}."
             )
         return verified
 
@@ -544,25 +318,15 @@ class FirewallService:
             raise ServiceUnavailableError("Windows Defender Firewall rules can only be removed on Windows.")
 
         prefix = build_app_rule_prefix(canon)
-        self._ps_runner(
-            _REMOVE_APP_RULE_PS,
-            payload={"rule_prefix": prefix, "group": SPEEDVIEW_FIREWALL_GROUP},
-            timeout=30.0,
-            elevated=True,
-        )
+        self.provider.remove_app_rules(prefix)
+
         verified = self._verify_app_state(canon)
         if verified.firewall_state in (FirewallRuleState.ALLOWED, FirewallRuleState.BLOCKED):
-            raise SpeedViewSecurityOpsError(f"SpeedView firewall rule is still active for {canon}.")
+            raise WindowsProviderError(f"SpeedView firewall rule is still active for {canon}.")
         return verified
 
     def cleanup_all_rules(self) -> int:
         """Remove all SpeedView-owned firewall rules cleanly (e.g., on uninstall)."""
         if not self.is_windows:
             return 0
-        resp = self._ps_runner(
-            _CLEANUP_ALL_RULES_PS,
-            payload={"group": SPEEDVIEW_FIREWALL_GROUP},
-            timeout=30.0,
-            elevated=True,
-        )
-        return int(resp.get("removed") or 0)
+        return int(self.provider.cleanup_all_rules())

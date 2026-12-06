@@ -13,14 +13,14 @@
 - [x] Main app icon (`speedview.ico`, `speedview.png`, `speedview.icns`, `speedview_icon.svg`) applied across `QApplication`, `MainWindow`, dialogs, executables, Inno Setup, and shortcuts
 - [x] One-click **Create Desktop Shortcut** button in Settings + automatic Desktop / Start Menu shortcuts during GUI & Inno Setup installation
 - [x] Main frameless SVG speedometer displays real-time monotonic throughput, cogwheel gear settings button, `FIREWALL` button (replacing visible `FLOAT` button while preserving `Ctrl+F` / Float mode), and live TCP latency (`#pingBadge`, `TCP LAT`)
-- [x] Application Firewall widget (`Ctrl+Shift+F`) discovers desktop apps by canonical executable path and manages only SpeedView-owned Windows Defender Firewall rules (`Allow`, `Disable` block rule, `Reset`) with UAC elevation & precedence notices
+- [x] Application Firewall widget (`Ctrl+Shift+F`) discovers desktop apps by canonical executable path and manages only SpeedView-owned Windows Defender Firewall rules via COM (`INetFwPolicy2` / `INetFwRules`, `Allow`, `Disable` block rule, `Reset`) with UAC elevation, read-back verification, and precedence notices
 - [x] About & Update dialogs always show features and changelogs across **all released versions**
 - [x] System tray integration works (`Show`, `Float Mode`, `Firewall`, `Data Usage`, `Settings`, `Test Network`, `Exit`) with `close_to_tray` support and tray-unavailable UI fallback
 - [x] Settings dialog enforces validation, schema migration, atomic `0o600` persistence, and OS `start_on_startup` sync
 - [x] Transparent compact corner Float widget (`136x40`) shows signal + speed only and anchors in the bottom-right corner on popup
 - [x] Closing Main / Data Usage / Network Test opens Float gadget when `close_to_tray` is active; closing Float minimizes to tray in background; closing Firewall leaves monitoring open
 - [x] Live HTTP test-file speed test streams real-time download & upload metrics (`measure_file_speed`) with partial-result reporting if upload fails
-- [x] Data Usage SVG window opens and displays **Estimated** `App | Data | Date` for Daily and Monthly views backed by SQLite (`0o600`, `RESET` confirmation prompt) alongside **Upload / Outbound** per-app QoS throttling (explicitly marking Download/Inbound unsupported)
+- [x] Data Usage SVG window opens and displays **Estimated** `App | Data | Date` for Daily and Monthly views backed by SQLite (`0o600`, `RESET` confirmation prompt) alongside **Upload / Outbound** per-app WMI/CIM Policy-based QoS throttling (`MSFT_NetQosPolicySettingData`, explicitly marking Home editions and Download/Inbound unsupported)
 
 ## 3. Error & Security Handling
 - [x] App handles disconnected interfaces, offline endpoints, and failed speed tests without aggregate metric misattribution or UI freezes
@@ -35,7 +35,7 @@
 
 ## 5. Testing & CI
 - [x] Bytecode check (`python -m compileall -q main.py installer.py speedview tests`) passes cleanly
-- [x] Modular unit test suites under `tests/` pass (`xvfb-run -a python -m unittest discover -s tests -v`)
+- [x] Modular unit test suites under `tests/` pass (`xvfb-run -a python -m unittest discover -s tests -v`), with gated live Windows COM/WMI verification in `tests/test_windows_integration.py`
 - [x] GitHub Actions CI workflow (`.github/workflows/ci.yml`) pins SHAs and covers Ubuntu (`ruff`, `bandit`, `pip-audit`, `coverage`), Windows, and macOS
 
 ## 6. Packaging & Release

@@ -12,6 +12,8 @@ hiddenimports = collect_submodules("speedview") + [
 if sys.platform == "win32":
     hiddenimports += [
         "win32com.client",
+        "pythoncom",
+        "pywintypes",
         "winshell",
     ]
 

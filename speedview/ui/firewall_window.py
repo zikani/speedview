@@ -454,7 +454,8 @@ class FirewallWindow(QWidget):
         self._render_rows()
 
         if fw_available:
-            self._set_busy(False, f"Loaded {len(self.apps)} applications. Windows Defender Firewall ready.")
+            summary = f"{note} " if note else ""
+            self._set_busy(False, f"{summary}Loaded {len(self.apps)} applications.")
         else:
             msg = note or "Windows Defender Firewall service is unavailable on this platform."
             self._set_busy(False, f"{msg} Discovered {len(self.apps)} active/known entries.", error=False)

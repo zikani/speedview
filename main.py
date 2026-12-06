@@ -220,6 +220,11 @@ def check_updates_on_startup(settings=None, force=False):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) >= 3 and sys.argv[1] == '--elevated-op':
+        from speedview.platform.windows.elevated_helper import run_elevated_request_file
+
+        sys.exit(run_elevated_request_file(sys.argv[2]))
+
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
         logging.info('Starting SpeedView application')
