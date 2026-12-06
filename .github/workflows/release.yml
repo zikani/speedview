@@ -257,7 +257,7 @@ jobs:
             dist/SpeedView-macos.zip.sha256
 
   release:
-    name: Sign Checksums & Publish GitHub Release
+    name: Collect Artifacts & Publish GitHub Release
     needs: [build-linux, build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -272,21 +272,27 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: speedview-*
+          path: release-assets
+          merge-multiple: true
+
       - name: Generate consolidated SHA-256 checksums
         run: |
           set -eu
-          (
-            cd release-assets
-            sha256sum \
-              SpeedView-Installer-x64.exe \
-              SpeedView-Setup.exe \
-              SpeedView-windows-x64.zip \
-              SpeedView-linux-x64.tar.gz \
-              SpeedView-linux-x64.zip \
-              SpeedView-linux-x64-Setup \
-              SpeedView-macos.zip > SpeedView-checksums.sha256
-          )
-          ls -lh release-assets
+          test -d release-assets
+          cd release-assets
+          sha256sum \
+            SpeedView-Installer-x64.exe \
+            SpeedView-Setup.exe \
+            SpeedView-windows-x64.zip \
+            SpeedView-linux-x64.tar.gz \
+            SpeedView-linux-x64.zip \
+            SpeedView-linux-x64-Setup \
+            SpeedView-macos.zip > SpeedView-checksums.sha256
+          ls -lh
 
       - name: Create GitHub Release and attach binaries
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
