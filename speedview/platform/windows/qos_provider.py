@@ -25,6 +25,7 @@ _HOME_EDITION_IDS = frozenset({"Core", "CoreSingleLanguage", "CoreCountrySpecifi
 # Documented ROOT\StandardCimv2 class for Policy-based QoS
 NET_QOS_NAMESPACE = "ROOT\\StandardCimv2"
 NET_QOS_CLASS = "MSFT_NetQosPolicySettingData"
+NET_QOS_QUERY = "SELECT * FROM MSFT_NetQosPolicySettingData"
 NET_QOS_POLICY_STORE = "localhost"
 NET_QOS_PROTOCOL_BOTH = 3
 NET_QOS_PROFILE_ALL = 31
@@ -196,7 +197,7 @@ class WindowsQosProvider:
         try:
             with self._use_com_apartment():
                 wmi_svc = self._connect_standard_cimv2()
-                instances = wmi_svc.ExecQuery(f"SELECT * FROM {NET_QOS_CLASS}")
+                instances = wmi_svc.ExecQuery(NET_QOS_QUERY)
                 policies: Dict[str, dict] = {}
                 for inst in instances:
                     name = str(getattr(inst, "Name", "") or "")
@@ -281,7 +282,7 @@ class WindowsQosProvider:
             with self._use_com_apartment():
                 wmi_svc = self._connect_standard_cimv2()
                 existing_inst = None
-                for inst in wmi_svc.ExecQuery(f"SELECT * FROM {NET_QOS_CLASS}"):
+                for inst in wmi_svc.ExecQuery(NET_QOS_QUERY):
                     if str(getattr(inst, "Name", "") or "") == policy_id:
                         existing_inst = inst
                         break
@@ -335,7 +336,7 @@ class WindowsQosProvider:
         try:
             with self._use_com_apartment():
                 wmi_svc = self._connect_standard_cimv2()
-                for inst in wmi_svc.ExecQuery(f"SELECT * FROM {NET_QOS_CLASS}"):
+                for inst in wmi_svc.ExecQuery(NET_QOS_QUERY):
                     if str(getattr(inst, "Name", "") or "") == policy_id:
                         inst.Delete_()
                         removed = True
@@ -363,7 +364,7 @@ class WindowsQosProvider:
                 wmi_svc = self._connect_standard_cimv2()
                 targets = [
                     inst
-                    for inst in wmi_svc.ExecQuery(f"SELECT * FROM {NET_QOS_CLASS}")
+                    for inst in wmi_svc.ExecQuery(NET_QOS_QUERY)
                     if str(getattr(inst, "Name", "") or "").startswith("SpeedView_QoS_")
                 ]
                 for inst in targets:
