@@ -184,9 +184,10 @@ def _is_forbidden_root_path(path):
     forbidden = {
         "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
         "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys",
-        "/tmp", "/usr", "/usr/local", "/var", "/Applications", "/Users",
+        "/usr", "/usr/local", "/var", "/Applications", "/Users",
         "/Library", "/System",
     }
+    forbidden.add(os.path.realpath(tempfile.gettempdir()))
     for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "SYSTEMROOT", "WINDIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "PROGRAMDATA"):
         val = os.getenv(env_key)
         if val:
@@ -634,7 +635,7 @@ class InstallerCore:
                     f"rm -rf {q_dir}\n"
                     'rm -f "$0"\n'
                 )
-            os.chmod(sh_path, 0o755)
+            os.chmod(sh_path, 0o700)
             subprocess.Popen(
                 ["/bin/sh", sh_path],
                 start_new_session=True,
