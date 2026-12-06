@@ -306,4 +306,3 @@ jobs:
             release-assets/SpeedView-macos.zip
             release-assets/SpeedView-macos.zip.sha256
             release-assets/SpeedView-checksums.sha256
-            release-assets/SpeedView-checksums.sha256.sig
