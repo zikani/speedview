@@ -133,30 +133,49 @@ The maintainer confirmed that VNC is used only to render and interact with the P
 
 **File:** `speedview/models/data_usage.py`; UI in `speedview/ui/data_usage_dialog.py`; README.
 
-The current algorithm enumerates active sockets, counts sockets per process name, then distributes aggregate interface byte deltas according to those weights. It does not measure bytes sent/received by each process. A process with many idle sockets can be assigned traffic it did not generate, and traffic from processes without visible sockets is misattributed.
+The current implementation is not a persistent independent collector. `MainWindow.on_bytes_transferred()` writes usage only when the speed controller emits byte deltas, coupling accounting to the UI monitor's sampling lifecycle. The dialog itself only reads SQLite every two seconds; closing it stops its refresh timer but should not stop collection. The tracker also has no dedicated background worker, baseline recovery, interface-reset handling, or explicit periodic flush policy. Its current process attribution enumerates active sockets and distributes aggregate interface byte deltas by socket count; this is an estimate, not real per-process accounting.
+
+**Target behavior:** Data usage collection must start automatically when the SpeedView application process starts, continue while the main window is hidden, minimized, in Float mode, or the usage dialog is closed, and persist data incrementally so daily/monthly totals survive application restarts. Collection must not depend on opening the Data Usage dialog or on speedometer UI refresh signals. With the existing tray-based application lifecycle, this means running for the lifetime of the background SpeedView process. It does not mean collecting while the user explicitly exits SpeedView, logs out, or powers off the machine.
 
 Choose one of two honest product directions:
 
 - **Accurate per-process accounting:** implement OS-specific accounting (Windows ETW/per-process network counters, Linux eBPF/netlink or supported accounting facilities, macOS process/network telemetry) behind a common provider interface. Clearly report permission and platform limitations.
 - **Estimated allocation:** retain the current approximation but label it as estimated, expose the attribution method, and do not market it as real per-app usage.
 
-Also set restrictive permissions on the SQLite database and its WAL/SHM files where supported, add schema migrations and a user confirmation before RESET.
+Implement a dedicated `DataUsageService` (or equivalent controller) with a clear start/stop lifecycle, separate from `DataUsageDialog` and speedometer presentation:
 
-**Acceptance tests:** idle process with many sockets; background system traffic; inaccessible process metadata; process exits between enumeration and accounting; no visible sockets; multi-instance database contention; database permission checks; reset confirmation.
+1. Start the collector during `MainWindow` initialization, before any window is shown or hidden. It must start in normal, start-minimized, and floating startup modes.
+2. Run sampling on a managed worker thread or Qt worker object; never block the GUI thread while reading counters, enumerating processes, or writing to SQLite. Use a configurable, conservative sampling interval (initial recommendation: 1–2 seconds) and monotonic timestamps.
+3. Read cumulative network counters from `psutil.net_io_counters(pernic=True)` (or a platform provider), selecting the configured interface or a clearly defined aggregate mode. Persist deltas independently of `SpeedController.bytes_transferred` so disabling/changing the speed display cannot silently stop usage accounting.
+4. Keep the previous counter snapshot in memory. On first start, interface change, adapter disappearance/reappearance, OS counter reset, or resume from sleep, establish a fresh baseline and do not manufacture a negative or huge usage spike. Document that traffic during downtime cannot be reconstructed from ordinary interface counters.
+5. Persist small batches frequently (e.g. every sample or bounded batch interval) and flush on graceful shutdown. Use a single-writer SQLite queue/connection, WAL, busy timeout, transaction boundaries, schema versioning, and safe recovery from database errors. Do not let a failed DB write kill the collector; expose a visible/logged degraded state and retry with bounded backoff.
+6. Ensure the collector is a singleton within the application process. Prevent duplicate sampling if multiple windows/dialogs are opened. Support clean stop, bounded join, final flush, and database close on explicit Exit; closing the Data Usage dialog must not stop the service.
+7. Keep the service alive while the app is hidden, minimized, in Float mode, or in the system tray. Verify `QApplication.setQuitOnLastWindowClosed(False)` and close-to-tray behavior do not terminate the process unexpectedly. Explicit Exit must stop the service.
+8. Add an optional `start_on_startup` integration so tracking begins after user login when the user has enabled OS startup. Do not silently install a privileged OS daemon or Windows service. Explain that tracking is unavailable before login/startup and while the app is fully exited. A true always-on system service is a separate future feature requiring platform-specific installers, permissions, service lifecycle, and privacy controls.
+9. Show collector status (Running, Paused/No interface, Recovering, Error) and last successful sample time in the Data Usage UI or tray/status view. Distinguish zero traffic from unavailable/error states.
+10. Preserve history across app upgrades and restarts. Add retention/cleanup policy only with explicit product requirements; never silently clear history. Keep timezone/day-boundary behavior consistent and test daylight-saving/time changes.
+11. For accurate per-process usage, implement OS-specific accounting (Windows ETW/per-process network counters, Linux eBPF/netlink or supported accounting facilities, macOS process/network telemetry) behind a provider interface. Clearly report permission and platform limitations. If that cannot be delivered in the first iteration, label current socket-weighted allocation as `Estimated` and do not present it as measured per-app usage. Prefer an `Unattributed/System` bucket when attribution is unavailable rather than inventing precision.
+12. Set restrictive permissions on the SQLite database and its WAL/SHM files where supported, add schema migrations and a user confirmation before RESET.
 
-### P1 — Correct application lifecycle and single-instance behavior
+**Acceptance tests:** collector starts before any dialog opens; starts minimized; keeps sampling after main window hide/Float/dialog close; totals accumulate with speed display disabled; restart preserves totals and resumes from a fresh baseline; selected interface switch/disconnect/reconnect; counter rollback; sleep/resume; DB locked/full/read-only/corrupt; transient write failure and recovery; app exit flushes and joins worker; no duplicate collector; OS startup enabled/disabled; idle process with many sockets; inaccessible process metadata; no visible sockets; multi-instance database contention; database permission checks; reset confirmation.
 
-**Files:** `speedview/ui/main_window.py`, `speedview/controllers/speed_controller.py`, `speedview/controllers/network_controller.py`, `speedview/models/data_usage.py`, `speedview/config/windows.py`.
+### P1 — Persistent background data-usage collection and application lifecycle
 
-1. Add explicit stop/cancel methods to controllers.
-2. Stop timers, cancel active requests, and wait for workers with bounded deadlines during shutdown.
-3. Close `DataUsageTracker` explicitly.
-4. Keep worker objects alive and prevent callbacks into destroyed Qt objects.
-5. Implement a real cross-platform single-instance lock. On Windows, retain the mutex handle for the application's lifetime; on Linux/macOS use a local lock/socket with safe stale-lock recovery.
-6. Honor `close_to_tray` consistently, or remove the setting if closing to Float/tray is intentionally unconditional.
-7. Check system tray availability and provide a visible recovery/exit path when no tray host exists.
+**Files:** `speedview/models/data_usage.py`, new `speedview/controllers/data_usage_service.py` (or equivalent), `speedview/ui/main_window.py`, `speedview/ui/data_usage_dialog.py`, `speedview/models/settings.py`, `speedview/config/windows.py`, platform startup registration utilities.
 
-**Acceptance tests:** close during connection check; close during download/upload; close while update download is active; second instance launch; tray unavailable; repeated open/close of dialogs; no orphaned threads or SQLite lock errors.
+1. Implement the dedicated persistent DataUsageService described above and start it exactly once during app initialization, independent of UI visibility.
+2. Ensure it samples OS interface counters independently from the speed display signal and writes durable deltas to SQLite.
+3. Keep collection active while hidden/minimized/floating/tray; closing the usage dialog must only close the view.
+4. Add explicit service stop, final flush, bounded worker join, and tracker close on explicit application Exit.
+5. Add an optional user-controlled OS-login startup path using existing startup registration; do not add a privileged service in this phase.
+6. Add explicit stop/cancel methods to other controllers.
+7. Stop timers, cancel active requests, and wait for workers with bounded deadlines during shutdown.
+8. Keep worker objects alive and prevent callbacks into destroyed Qt objects.
+9. Implement a real cross-platform single-instance lock. On Windows, retain the mutex handle for the application's lifetime; on Linux/macOS use a local lock/socket with safe stale-lock recovery.
+10. Honor `close_to_tray` consistently, or remove the setting if closing to Float/tray is intentionally unconditional.
+11. Check system tray availability and provide a visible recovery/exit path when no tray host exists.
+
+**Acceptance tests:** data collector starts in normal/minimized/floating modes; collection continues while all windows are hidden; close/reopen Data Usage dialog does not reset or duplicate collection; totals survive restart; optional OS startup launches one collector; explicit Exit flushes and stops it; close during connection check; close during download/upload; close while update download is active; second instance launch; tray unavailable; repeated open/close of dialogs; no orphaned threads or SQLite lock errors.
 
 ### P2 — Installer, startup registration and platform integration
 
@@ -213,10 +232,11 @@ Also set restrictive permissions on the SQLite database and its WAL/SHM files wh
 | 4 | Make updater replacement transactional | updater + installer | Failed update preserves/restores working install |
 | 5 | Harden settings schema and atomic writes | settings + settings dialog | Malformed config cannot shadow methods or crash UI |
 | 6 | Correct speed sampling and interface fallback | both controllers | Measurements use real elapsed time and explicit adapter state |
-| 7 | Correct data usage semantics | data usage model + dialog + README | Per-app numbers are accurate or clearly labelled estimates |
-| 8 | Fix worker shutdown and single-instance handling | main window + controllers + OS integration | No orphan workers, duplicate instances or unclosed DB |
-| 9 | Harden installer and startup integration | installer + windows utilities | Safe path handling and scoped process termination |
-| 10 | Expand tests and CI security gates | tests + workflows + requirements | Regression suite covers all P0/P1 fixes |
+| 7 | Build persistent background data-usage service | new service + data usage model + main window + startup integration | Sampling starts at app launch, survives UI hide/dialog close/restart, and flushes on Exit |
+| 8 | Correct data usage attribution semantics | data usage provider + dialog + README | Per-app numbers are accurate or clearly labelled estimates |
+| 9 | Fix worker shutdown and single-instance handling | main window + controllers + OS integration | No orphan workers, duplicate instances or unclosed DB |
+| 10 | Harden installer and startup integration | installer + windows utilities | Safe path handling and scoped process termination |
+| 11 | Expand tests and CI security gates | tests + workflows + requirements | Regression suite covers all P0/P1 fixes |
 
 ## Definition of done
 
