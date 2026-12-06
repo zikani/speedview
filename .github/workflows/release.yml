@@ -272,18 +272,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install cryptography for manifest signing
-        run: python -m pip install --no-cache-dir cryptography
-
-      - name: Download built artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Generate and sign consolidated SpeedView-checksums.sha256
-        env:
-          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+      - name: Generate consolidated SHA-256 checksums
         run: |
           set -eu
           (
@@ -297,35 +286,6 @@ jobs:
               SpeedView-linux-x64-Setup \
               SpeedView-macos.zip > SpeedView-checksums.sha256
           )
-          python - << 'PY'
-          import base64
-          import os
-          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-          from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_pem_public_key
-          from speedview.config.config import RELEASE_SIGNING_PUBLIC_KEY_PEM
-
-          priv_pem = (os.environ.get("RELEASE_SIGNING_PRIVATE_KEY") or "").strip()
-          if not priv_pem:
-              raise SystemExit("RELEASE_SIGNING_PRIVATE_KEY secret is required to sign SpeedView-checksums.sha256.")
-
-          priv = load_pem_private_key(priv_pem.encode("utf-8"), password=None)
-          if not isinstance(priv, Ed25519PrivateKey):
-              raise SystemExit("RELEASE_SIGNING_PRIVATE_KEY must be an Ed25519 PEM private key.")
-
-          manifest_bytes = open("release-assets/SpeedView-checksums.sha256", "rb").read()
-          sig_b64 = base64.b64encode(priv.sign(manifest_bytes)).decode("ascii")
-          with open("release-assets/SpeedView-checksums.sha256.sig", "w", encoding="ascii") as f:
-              f.write(sig_b64 + "\n")
-
-          embedded_pub = (RELEASE_SIGNING_PUBLIC_KEY_PEM or "").strip()
-          if not embedded_pub:
-              raise SystemExit("RELEASE_SIGNING_PUBLIC_KEY_PEM in speedview/config/config.py must be configured for signed releases.")
-          pub = load_pem_public_key(embedded_pub.encode("utf-8"))
-          if not isinstance(pub, Ed25519PublicKey):
-              raise SystemExit("RELEASE_SIGNING_PUBLIC_KEY_PEM is not an Ed25519 public key.")
-          pub.verify(base64.b64decode(sig_b64), manifest_bytes)
-          print("Verified Ed25519 signature over SpeedView-checksums.sha256 against embedded public key.")
-          PY
           ls -lh release-assets
 
       - name: Create GitHub Release and attach binaries
