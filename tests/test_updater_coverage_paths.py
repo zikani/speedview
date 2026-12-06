@@ -159,8 +159,10 @@ class TestUpdaterCoveragePaths(unittest.TestCase):
         self.checker._validate_payload_layout(source, executable, source_run=True)
         with self.assertRaises(UpdateInstallError):
             self.checker._validate_payload_layout(os.path.join(root, "missing"), executable)
+        invalid_bundle = os.path.join(root, "invalid_bundle")
+        os.makedirs(invalid_bundle)
         with self.assertRaises(UpdateInstallError):
-            self.checker._validate_payload_layout(source, executable, source_run=False)
+            self.checker._validate_payload_layout(invalid_bundle, executable, source_run=False)
 
     def test_resolve_payload_directory_binary_and_zip(self):
         root = self.temp_dir.name
