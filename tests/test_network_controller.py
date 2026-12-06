@@ -333,7 +333,7 @@ class TestNetworkController(unittest.TestCase):
         from speedview.controllers.network_controller import _ChunkedUploadReader
 
         progress = []
-        with patch("speedview.controllers.network_controller.time.perf_counter", side_effect=[10.0, 10.2, 10.3]):
+        with patch("speedview.controllers.network_controller.time.perf_counter", side_effect=[10.0, 10.2, 10.3, 10.4]):
             reader = _ChunkedUploadReader(10, chunk_size=4, on_progress=lambda sent, speed: progress.append((sent, speed)))
             self.assertEqual(len(reader), 10)
             self.assertEqual(reader.read(4), b"U" * 4)
@@ -379,7 +379,7 @@ class TestNetworkController(unittest.TestCase):
             self.assertEqual(nc.get_cached_interface_details(), details)
             self.assertEqual(nc.get_cached_interface_details(), details)
             getter.assert_called_once()
-        self.assertEqual(nc.get_connection_info(), ("Ethernet", "100 Mbps • 192.0.2.8"))
+        self.assertEqual(nc.get_connection_info(use_cache=True), ("Ethernet", "100 Mbps • 192.0.2.8"))
 
         nc.interface_details = details
         nc.selected_interface = "eth0"
