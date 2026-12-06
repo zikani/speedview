@@ -198,7 +198,7 @@ def create_desktop_shortcut(target_path=None, icon_path=None):
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(f"#!/bin/sh\nnohup {cmd} >/dev/null 2>&1 &\n")
             os.replace(tmp, shortcut_path)
-            os.chmod(shortcut_path, 0o755)
+            os.chmod(shortcut_path, 0o700)
             return os.path.isfile(shortcut_path)
         except (OSError, ValueError):
             return False
@@ -220,7 +220,7 @@ def create_desktop_shortcut(target_path=None, icon_path=None):
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(content)
         os.replace(tmp, shortcut_path)
-        os.chmod(shortcut_path, 0o755)
+        os.chmod(shortcut_path, 0o700)
         return os.path.isfile(shortcut_path)
     except (OSError, ValueError):
         return False
@@ -299,7 +299,7 @@ def create_start_menu_shortcut(target_path=None, icon_path=None, uninstaller_pat
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(content)
             os.replace(tmp, desktop_file)
-            os.chmod(desktop_file, 0o755)
+            os.chmod(desktop_file, 0o700)
             return os.path.isfile(desktop_file)
         except (OSError, ValueError):
             return False
