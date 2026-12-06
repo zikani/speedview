@@ -295,7 +295,6 @@ class TestNetworkController(unittest.TestCase):
 
     def test_macos_wifi_parser_off_missing_and_connected(self):
         nc = NetworkController()
-        airport = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport"
         with patch("speedview.controllers.network_controller.os.path.exists", return_value=False):
             self.assertEqual(nc._detect_wifi_macos("en0"), (False, None, None, None))
         with patch("speedview.controllers.network_controller.os.path.exists", return_value=True), \
