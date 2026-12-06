@@ -45,6 +45,8 @@ class UpdateDialog(QDialog):
         self.settings = settings
         self.force_check = force_check
         self.updater = UpdateChecker(settings=settings)
+        self.worker = None
+        self._closing = False
         self.init_ui()
         if auto_check:
             self.check_for_updates()
@@ -194,6 +196,8 @@ class UpdateDialog(QDialog):
         self.worker.start()
 
     def update_progress(self, progress):
+        if self._closing:
+            return
         if progress < 0:
             if self.progress_bar.maximum() != 0:
                 self.progress_bar.setRange(0, 0)
@@ -203,6 +207,8 @@ class UpdateDialog(QDialog):
             self.progress_bar.setValue(int(progress))
 
     def update_bytes_progress(self, downloaded, total):
+        if self._closing:
+            return
         mb = downloaded / (1024 * 1024)
         if total > 0:
             total_mb = total / (1024 * 1024)
@@ -220,11 +226,28 @@ class UpdateDialog(QDialog):
             widget = widget.parent() if hasattr(widget, 'parent') else None
         return None
 
+    def _stop_worker(self):
+        self._closing = True
+        worker = getattr(self, "worker", None)
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+            worker.wait(1500)
+
+    def reject(self):
+        self._stop_worker()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._stop_worker()
+        super().closeEvent(event)
+
     def install_update(self, update_file):
+        if self._closing:
+            return
         reply = QMessageBox.question(
             self,
             'Install Update',
-            f'Update downloaded and extracted in:\n{self.updater.staged_dir or update_file}\n\n'
+            f'Update downloaded and verified in:\n{self.updater.staged_dir or update_file}\n\n'
             'Install now? SpeedView will close, replace its files, and restart automatically.',
             QMessageBox.Yes | QMessageBox.No,
         )
@@ -246,6 +269,8 @@ class UpdateDialog(QDialog):
             self.status_label.setText("Update staged. Click Download & Install whenever ready.")
 
     def show_error(self, error_message):
+        if self._closing:
+            return
         self.progress_bar.hide()
         self.update_button.setEnabled(True)
         self.status_label.setText(f"Update error: {error_message}")

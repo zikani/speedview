@@ -60,7 +60,19 @@ def _cleanup_stale_x_lock(display_num: str = '99'):
                     pass
 
 
+def _is_dev_preview_enabled() -> bool:
+    """Only enable embedded noVNC/Xvfb bridge during un-packaged AI Studio source dev runs."""
+    if getattr(sys, "frozen", False):
+        return False
+    if os.environ.get("SPEEDVIEW_DISABLE_DEV_VNC") == "1":
+        return False
+    port_str = os.environ.get("PORT", "").strip()
+    return port_str.isdigit()
+
+
 def _start_virtual_display_server(port: int) -> bool:
+    if getattr(sys, "frozen", False):
+        return False
     if _is_port_open(port):
         return False
     required_bins = ('Xvfb', 'x11vnc', 'websockify')
@@ -90,12 +102,12 @@ def _start_virtual_display_server(port: int) -> bool:
     display_env['DISPLAY'] = ':99'
 
     try:
-        xvfb_log = open('/tmp/xvfb.log', 'ab')
-        xvfb = subprocess.Popen(
-            ['Xvfb', ':99', '-screen', '0', '900x700x24'],
-            stdout=xvfb_log,
-            stderr=subprocess.STDOUT,
-        )
+        with open('/tmp/xvfb.log', 'ab') as xvfb_log:
+            xvfb = subprocess.Popen(
+                ['Xvfb', ':99', '-screen', '0', '900x700x24'],
+                stdout=xvfb_log,
+                stderr=subprocess.STDOUT,
+            )
         _DISPLAY_PROCS.append(xvfb)
 
         deadline = time.monotonic() + 1.5
@@ -109,23 +121,32 @@ def _start_virtual_display_server(port: int) -> bool:
             raise TimeoutError('Timed out waiting for Xvfb socket')
 
         if shutil.which('openbox'):
-            ob_log = open('/tmp/openbox.log', 'ab')
-            openbox = subprocess.Popen(
-                ['openbox'],
-                env=display_env,
-                stdout=ob_log,
-                stderr=subprocess.STDOUT,
-            )
+            with open('/tmp/openbox.log', 'ab') as ob_log:
+                openbox = subprocess.Popen(
+                    ['openbox'],
+                    env=display_env,
+                    stdout=ob_log,
+                    stderr=subprocess.STDOUT,
+                )
             _DISPLAY_PROCS.append(openbox)
 
         vnc_port = 5900
-        vnc_log = open('/tmp/x11vnc.log', 'ab')
-        x11vnc = subprocess.Popen(
-            ['x11vnc', '-display', ':99', '-forever', '-nopw', '-shared', '-rfbport', str(vnc_port)],
-            env=display_env,
-            stdout=vnc_log,
-            stderr=subprocess.STDOUT,
-        )
+        with open('/tmp/x11vnc.log', 'ab') as vnc_log:
+            x11vnc = subprocess.Popen(
+                [
+                    'x11vnc',
+                    '-display', ':99',
+                    '-localhost',
+                    '-listen', '127.0.0.1',
+                    '-forever',
+                    '-nopw',
+                    '-shared',
+                    '-rfbport', str(vnc_port),
+                ],
+                env=display_env,
+                stdout=vnc_log,
+                stderr=subprocess.STDOUT,
+            )
         _DISPLAY_PROCS.append(x11vnc)
 
         deadline = time.monotonic() + 1.5
@@ -138,12 +159,12 @@ def _start_virtual_display_server(port: int) -> bool:
         else:
             raise TimeoutError('Timed out waiting for x11vnc')
 
-        ws_log = open('/tmp/websockify.log', 'ab')
-        websockify = subprocess.Popen(
-            ['websockify', '--web=/usr/share/novnc', str(port), f'localhost:{vnc_port}'],
-            stdout=ws_log,
-            stderr=subprocess.STDOUT,
-        )
+        with open('/tmp/websockify.log', 'ab') as ws_log:
+            websockify = subprocess.Popen(
+                ['websockify', '--web=/usr/share/novnc', str(port), f'127.0.0.1:{vnc_port}'],
+                stdout=ws_log,
+                stderr=subprocess.STDOUT,
+            )
         _DISPLAY_PROCS.append(websockify)
 
         deadline = time.monotonic() + 1.5
@@ -164,7 +185,7 @@ def _start_virtual_display_server(port: int) -> bool:
 
         signal.signal(signal.SIGTERM, _handle_sigterm)
         os.environ['DISPLAY'] = ':99'
-        logging.info('Started virtual display server on DISPLAY=:99 (noVNC on port %s)', port)
+        logging.info('Started dev-only virtual display server on DISPLAY=:99 (loopback VNC -> noVNC port %s)', port)
         return True
     except Exception as exc:
         logging.warning('Virtual display server failed (%s); falling back to offscreen', exc)
@@ -183,8 +204,7 @@ def _configure_headless_qt():
             runtime_dir = f'/tmp/runtime-{os.getuid()}'
             os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
             os.environ['XDG_RUNTIME_DIR'] = runtime_dir
-        port_str = os.environ.get('PORT', '').strip()
-        if port_str.isdigit() and _start_virtual_display_server(int(port_str)):
+        if _is_dev_preview_enabled() and _start_virtual_display_server(int(os.environ['PORT'].strip())):
             return
         os.environ['QT_QPA_PLATFORM'] = 'offscreen'
         logging.info('No display detected on Linux; using QT_QPA_PLATFORM=offscreen')
@@ -203,6 +223,12 @@ if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
         logging.info('Starting SpeedView application')
+        from speedview.config.windows import check_single_instance
+
+        if os.environ.get('SPEEDVIEW_ALLOW_MULTI_INSTANCE') != '1' and not check_single_instance():
+            logging.info('Another instance of SpeedView is already running; exiting.')
+            sys.exit(0)
+
         _configure_headless_qt()
 
         from PyQt5.QtWidgets import QApplication

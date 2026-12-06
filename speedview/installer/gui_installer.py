@@ -1,4 +1,7 @@
 import argparse
+import base64
+import json
+import logging
 import os
 import platform
 import shutil
@@ -6,7 +9,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
+import psutil
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication,
@@ -35,6 +40,14 @@ from speedview.config.windows import (
     remove_uninstall_reg_key,
 )
 from speedview.utils.icon_utils import get_app_icon
+
+
+logger = logging.getLogger(__name__)
+MANIFEST_FILENAME = ".speedview-manifest.json"
+
+
+class InstallerError(Exception):
+    """Typed error raised on unsafe or failed installer/uninstaller operations."""
 
 
 INSTALLER_QSS = """
@@ -142,8 +155,73 @@ QPushButton#dangerBtn:hover {
 """
 
 
+def _path_is_within(child_path, parent_path):
+    """Return True if child_path resolves inside or equal to parent_path."""
+    try:
+        real_child = os.path.realpath(os.path.abspath(child_path))
+        real_parent = os.path.realpath(os.path.abspath(parent_path))
+        return os.path.commonpath([real_child, real_parent]) == real_parent
+    except (ValueError, OSError):
+        return False
+
+
+def _is_forbidden_root_path(path):
+    """Reject filesystem roots, user profile/home directories, and OS-level parent folders."""
+    real = os.path.realpath(os.path.abspath(path))
+    norm = os.path.normcase(real)
+
+    # Filesystem root (/, C:\)
+    drive, tail = os.path.splitdrive(real)
+    if real == os.path.dirname(real) or tail in ("", os.sep, "/"):
+        return True
+
+    # Home / user root
+    home_dir = os.path.realpath(os.path.expanduser("~"))
+    if norm == os.path.normcase(home_dir):
+        return True
+
+    # Common system parent roots
+    forbidden = {
+        "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
+        "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys",
+        "/tmp", "/usr", "/usr/local", "/var", "/Applications", "/Users",
+        "/Library", "/System",
+    }
+    for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "SYSTEMROOT", "WINDIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "PROGRAMDATA"):
+        val = os.getenv(env_key)
+        if val:
+            forbidden.add(os.path.realpath(os.path.abspath(val)))
+
+    forbidden_norm = {os.path.normcase(os.path.realpath(p)) for p in forbidden}
+    return norm in forbidden_norm
+
+
+def validate_install_target(install_dir):
+    if not install_dir or not isinstance(install_dir, str) or not install_dir.strip():
+        raise InstallerError("Installation directory cannot be empty.")
+    canonical = os.path.realpath(os.path.abspath(install_dir.strip()))
+    if _is_forbidden_root_path(canonical):
+        raise InstallerError(f"Refusing to install directly into protected system/root path: {canonical}")
+    return canonical
+
+
+def validate_uninstall_target(install_dir):
+    if not install_dir or not isinstance(install_dir, str) or not install_dir.strip():
+        raise InstallerError("Uninstall directory cannot be empty.")
+    canonical = os.path.realpath(os.path.abspath(install_dir.strip()))
+    if _is_forbidden_root_path(canonical):
+        raise InstallerError(f"Refusing to uninstall protected system or root path: {canonical}")
+    if not os.path.isdir(canonical):
+        raise InstallerError(f"Target directory does not exist: {canonical}")
+    if not InstallerCore.has_install_marker(canonical):
+        raise InstallerError(
+            f"Target directory does not appear to contain a valid SpeedView installation: {canonical}"
+        )
+    return canonical
+
+
 class InstallerCore:
-    """Cross-platform SpeedView installer/uninstaller engine (Program Files / onedir layout)."""
+    """Cross-platform transactional SpeedView installer/uninstaller engine."""
 
     def __init__(self, payload_dir=None):
         self.payload_dir = os.path.abspath(payload_dir) if payload_dir else self.resolve_payload_dir()
@@ -173,35 +251,88 @@ class InstallerCore:
     @staticmethod
     def find_installed_binary(install_dir):
         """Return installed launcher binary path if present inside install_dir."""
-        for candidate in ("SpeedView.exe", "SpeedView", "SpeedView-linux-x64", "main.py"):
+        for candidate in ("SpeedView.exe", "SpeedView", "SpeedView-linux-x64"):
             full = os.path.join(install_dir, candidate)
             if os.path.isfile(full):
                 return full
+        main_py = os.path.join(install_dir, "main.py")
+        pkg_init = os.path.join(install_dir, "speedview", "__init__.py")
+        if os.path.isfile(main_py) and os.path.isfile(pkg_init):
+            return main_py
         return None
 
     @staticmethod
-    def is_installed(install_dir):
-        return bool(install_dir and os.path.isdir(install_dir) and InstallerCore.find_installed_binary(install_dir))
+    def has_install_marker(install_dir):
+        """Return True if install_dir contains a SpeedView manifest marker or verified SpeedView entrypoint."""
+        if not install_dir or not os.path.isdir(install_dir):
+            return False
+        manifest_path = os.path.join(install_dir, MANIFEST_FILENAME)
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and data.get("app") == "SpeedView":
+                    return True
+            except Exception:
+                pass
+        return InstallerCore.find_installed_binary(install_dir) is not None
 
     @staticmethod
-    def _stop_running_app(install_dir=None):
-        system = platform.system()
-        try:
-            if system == "Windows":
-                subprocess.run(
-                    ["taskkill", "/F", "/IM", "SpeedView.exe"],
-                    capture_output=True,
-                    check=False,
-                )
-            elif system in ("Linux", "Darwin"):
-                if install_dir:
-                    subprocess.run(
-                        ["pkill", "-f", os.path.abspath(install_dir)],
-                        capture_output=True,
-                        check=False,
-                    )
-        except Exception:
-            pass
+    def is_installed(install_dir):
+        return InstallerCore.has_install_marker(install_dir)
+
+    @staticmethod
+    def validate_install_target(install_dir):
+        return validate_install_target(install_dir)
+
+    @staticmethod
+    def validate_uninstall_target(install_dir):
+        return validate_uninstall_target(install_dir)
+
+    @staticmethod
+    def _process_belongs_to_dir(proc_info, canonical_install_dir):
+        """Return True only if the process executable or script lives inside canonical_install_dir."""
+        exe = proc_info.get("exe")
+        if exe and _path_is_within(exe, canonical_install_dir):
+            return True
+        cmdline = proc_info.get("cmdline") or []
+        for arg in cmdline[:2]:
+            if arg and os.path.isabs(arg) and _path_is_within(arg, canonical_install_dir):
+                return True
+        return False
+
+    @staticmethod
+    def _stop_running_app(install_dir=None, timeout=4.0):
+        """Terminate only running SpeedView processes executing from install_dir."""
+        if not install_dir:
+            return []
+        canonical_dir = os.path.realpath(os.path.abspath(install_dir))
+        current_pid = os.getpid()
+        matched = []
+        for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+            try:
+                if proc.info.get("pid") == current_pid:
+                    continue
+                if InstallerCore._process_belongs_to_dir(proc.info, canonical_dir):
+                    matched.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+        for proc in matched:
+            try:
+                proc.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        gone, alive = psutil.wait_procs(matched, timeout=max(0.5, timeout / 2.0))
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if alive:
+            psutil.wait_procs(alive, timeout=max(0.5, timeout / 2.0))
+        return [p.pid for p in matched]
 
     @staticmethod
     def _copy_source_tree(src_root, dest_dir):
@@ -221,20 +352,21 @@ class InstallerCore:
             )
 
     @staticmethod
-    def _copy_payload(payload_dir, dest_dir, progress_callback=None):
-        os.makedirs(dest_dir, exist_ok=True)
-        if os.path.isfile(os.path.join(payload_dir, "main.py")) and not (
+    def _stage_payload(payload_dir, stage_dir, progress_callback=None):
+        """Stage payload into stage_dir cleanly so destination is never half-overwritten."""
+        os.makedirs(stage_dir, exist_ok=True)
+        is_source_layout = os.path.isfile(os.path.join(payload_dir, "main.py")) and not (
             os.path.isfile(os.path.join(payload_dir, "SpeedView.exe"))
             or os.path.isfile(os.path.join(payload_dir, "SpeedView"))
-        ):
+        )
+        if is_source_layout:
             if progress_callback:
                 progress_callback(45, "Copying SpeedView application package...")
-            InstallerCore._copy_source_tree(payload_dir, dest_dir)
+            InstallerCore._copy_source_tree(payload_dir, stage_dir)
             if progress_callback:
-                progress_callback(75, "Application files installed.")
+                progress_callback(75, "Application files staged.")
             return
 
-        # Unwrap single top-level SpeedView folder inside payload if present
         entries = os.listdir(payload_dir)
         effective_src = payload_dir
         if len(entries) == 1 and os.path.isdir(os.path.join(payload_dir, entries[0])):
@@ -243,13 +375,16 @@ class InstallerCore:
                 effective_src = inner
 
         all_items = []
-        for root, dirs, files in os.walk(effective_src):
+        for root, _dirs, files in os.walk(effective_src):
             for f in files:
                 src_file = os.path.join(root, f)
                 rel = os.path.relpath(src_file, effective_src)
-                all_items.append((src_file, os.path.join(dest_dir, rel)))
+                all_items.append((src_file, os.path.join(stage_dir, rel)))
 
-        total = max(1, len(all_items))
+        if not all_items:
+            raise InstallerError(f"Payload directory contains no installable files: {payload_dir}")
+
+        total = len(all_items)
         for idx, (src_file, dst_file) in enumerate(all_items, start=1):
             os.makedirs(os.path.dirname(dst_file), exist_ok=True)
             shutil.copy2(src_file, dst_file)
@@ -257,7 +392,20 @@ class InstallerCore:
                 os.chmod(dst_file, os.stat(dst_file).st_mode | stat.S_IXUSR)
             if progress_callback and (idx % 10 == 0 or idx == total):
                 pct = 20 + int((idx / total) * 55)
-                progress_callback(pct, f"Extracting files ({idx}/{total})...")
+                progress_callback(pct, f"Staging files ({idx}/{total})...")
+
+    @staticmethod
+    def _write_install_manifest(target_dir):
+        manifest_path = os.path.join(target_dir, MANIFEST_FILENAME)
+        manifest = {
+            "app": "SpeedView",
+            "version": APP_VERSION,
+            "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        tmp_manifest = manifest_path + ".tmp"
+        with open(tmp_manifest, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+        os.replace(tmp_manifest, manifest_path)
 
     def install(
         self,
@@ -268,16 +416,49 @@ class InstallerCore:
         stop_running=True,
         progress_callback=None,
     ):
-        """Install or upgrade SpeedView into install_dir (default Program Files\\SpeedView)."""
-        target_dir = os.path.abspath(install_dir or INSTALL_DIR)
+        """Transactionally install or upgrade SpeedView into install_dir with backup & rollback."""
+        target_dir = self.validate_install_target(install_dir or INSTALL_DIR)
         if progress_callback:
             progress_callback(5, f"Preparing installation in {target_dir}...")
 
         if stop_running:
             self._stop_running_app(target_dir)
 
-        if os.path.abspath(self.payload_dir) != target_dir:
-            self._copy_payload(self.payload_dir, target_dir, progress_callback=progress_callback)
+        same_dir_install = os.path.realpath(self.payload_dir) == target_dir
+        if not same_dir_install:
+            parent_dir = os.path.dirname(target_dir)
+            os.makedirs(parent_dir, exist_ok=True)
+            suffix = f"{os.getpid()}_{int(time.time())}"
+            stage_dir = f"{target_dir}.staging_{suffix}"
+            backup_dir = f"{target_dir}.backup_{suffix}"
+            had_existing = os.path.exists(target_dir)
+
+            try:
+                self._stage_payload(self.payload_dir, stage_dir, progress_callback=progress_callback)
+                if self.find_installed_binary(stage_dir) is None:
+                    raise InstallerError("Staged SpeedView payload lacks a runnable application binary.")
+                self._write_install_manifest(stage_dir)
+
+                if had_existing:
+                    if os.path.exists(backup_dir):
+                        shutil.rmtree(backup_dir, ignore_errors=True)
+                    shutil.move(target_dir, backup_dir)
+                try:
+                    shutil.move(stage_dir, target_dir)
+                except Exception:
+                    if had_existing and os.path.exists(backup_dir):
+                        if os.path.exists(target_dir):
+                            shutil.rmtree(target_dir, ignore_errors=True)
+                        shutil.move(backup_dir, target_dir)
+                    raise
+                if os.path.exists(backup_dir):
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+            except Exception:
+                if os.path.exists(stage_dir):
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
+        else:
+            self._write_install_manifest(target_dir)
 
         # Copy self into install_dir as uninstaller when frozen as SpeedView-Setup
         uninstaller_path = None
@@ -291,7 +472,6 @@ class InstallerCore:
             except OSError:
                 pass
         else:
-            # Create source-based uninstall launcher reference
             installer_script = os.path.abspath(__file__)
             uninstaller_path = os.path.join(target_dir, "installer.py")
             root_installer = os.path.abspath(os.path.join(os.path.dirname(installer_script), "..", "..", "installer.py"))
@@ -314,7 +494,7 @@ class InstallerCore:
 
         shortcut_target = launched_target
         if launched_target and launched_target.endswith(".py"):
-            shortcut_target = None  # let shortcut helper invoke python + main.py cleanly if run from source
+            shortcut_target = None
 
         if progress_callback:
             progress_callback(82, "Creating shortcuts and system registration...")
@@ -351,8 +531,8 @@ class InstallerCore:
         }
 
     def uninstall(self, install_dir=None, stop_running=True, allow_deferred_cleanup=True, progress_callback=None):
-        """Remove SpeedView application folder, shortcuts, autostart, and uninstall registry entry."""
-        target_dir = os.path.abspath(install_dir or INSTALL_DIR)
+        """Safely remove validated SpeedView application folder, shortcuts, autostart, and uninstall registry entry."""
+        target_dir = self.validate_uninstall_target(install_dir or INSTALL_DIR)
         if progress_callback:
             progress_callback(10, "Stopping SpeedView background process...")
 
@@ -371,14 +551,14 @@ class InstallerCore:
 
         running_inside_target = (
             getattr(sys, "frozen", False)
-            and os.path.commonpath([os.path.abspath(sys.executable), target_dir]) == target_dir
+            and _path_is_within(os.path.abspath(sys.executable), target_dir)
         )
 
         if os.path.isdir(target_dir):
             if running_inside_target and allow_deferred_cleanup:
                 self._schedule_self_delete(target_dir)
             else:
-                shutil.rmtree(target_dir, ignore_errors=True)
+                shutil.rmtree(target_dir)
 
         if progress_callback:
             progress_callback(100, "SpeedView uninstalled cleanly.")
@@ -386,39 +566,48 @@ class InstallerCore:
 
     @staticmethod
     def _schedule_self_delete(target_dir):
-        """Spawn a small detached script to remove install_dir once the uninstaller exits."""
+        """Spawn a detached encoded helper to remove validated target_dir once uninstaller PID exits."""
+        canonical_target = InstallerCore.validate_uninstall_target(target_dir)
         pid = os.getpid()
         if platform.system() == "Windows":
-            fd, bat_path = tempfile.mkstemp(prefix="speedview_uninstall_", suffix=".bat")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(
-                    "@echo off\r\n"
-                    f"set RETRIES=0\r\n"
-                    ":waitloop\r\n"
-                    f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
-                    "if %ERRORLEVEL%==0 (\r\n"
-                    "  set /A RETRIES+=1\r\n"
-                    "  if %RETRIES% LSS 20 (\r\n"
-                    "    timeout /t 1 /nobreak > nul\r\n"
-                    "    goto waitloop\r\n"
-                    "  )\r\n"
-                    ")\r\n"
-                    f'if exist "{target_dir}" rmdir /S /Q "{target_dir}"\r\n'
-                    '(goto) 2>nul & del "%~f0"\r\n'
-                )
+            cfg_b64 = base64.b64encode(
+                json.dumps({"pid": pid, "target": canonical_target}).encode("utf-8")
+            ).decode("ascii")
+            ps_code = (
+                "$ErrorActionPreference = 'Stop'\n"
+                f"$cfg = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{cfg_b64}')) | ConvertFrom-Json\n"
+                "$deadline = (Get-Date).AddSeconds(20)\n"
+                "while ((Get-Date) -lt $deadline) {\n"
+                "  if (-not (Get-Process -Id $cfg.pid -ErrorAction SilentlyContinue)) { break }\n"
+                "  Start-Sleep -Milliseconds 200\n"
+                "}\n"
+                "if (Get-Process -Id $cfg.pid -ErrorAction SilentlyContinue) { exit 2 }\n"
+                "if (Test-Path -LiteralPath $cfg.target) { Remove-Item -LiteralPath $cfg.target -Recurse -Force }\n"
+            )
+            encoded_cmd = base64.b64encode(ps_code.encode("utf-16-le")).decode("ascii")
             flags = (
                 getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 | getattr(subprocess, "DETACHED_PROCESS", 0)
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
-            subprocess.Popen(["cmd", "/c", bat_path], creationflags=flags, close_fds=True)
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded_cmd],
+                creationflags=flags,
+                close_fds=True,
+            )
         else:
             fd, sh_path = tempfile.mkstemp(prefix="speedview_uninstall_", suffix=".sh")
-            q_dir = "'" + target_dir.replace("'", "'\"'\"'") + "'"
+            q_dir = "'" + canonical_target.replace("'", "'\"'\"'") + "'"
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(
                     "#!/bin/sh\n"
-                    f"while kill -0 {pid} 2>/dev/null; do sleep 0.2; done\n"
+                    f"PID={int(pid)}\n"
+                    "TRIES=0\n"
+                    'while kill -0 "$PID" 2>/dev/null && [ "$TRIES" -lt 100 ]; do\n'
+                    "  sleep 0.2\n"
+                    "  TRIES=$((TRIES + 1))\n"
+                    "done\n"
+                    'if kill -0 "$PID" 2>/dev/null; then exit 2; fi\n'
                     f"rm -rf {q_dir}\n"
                     'rm -f "$0"\n'
                 )
@@ -617,7 +806,13 @@ class InstallerWindow(QDialog):
         self.path_input.setEnabled(not busy)
 
     def start_install(self):
-        target_dir = self.path_input.text().strip() or self.default_dir
+        raw_dir = self.path_input.text().strip() or self.default_dir
+        try:
+            target_dir = self.core.validate_install_target(raw_dir)
+        except InstallerError as exc:
+            QMessageBox.warning(self, "Invalid Destination", str(exc))
+            return
+
         self._set_busy(True)
         self.progress_bar.setValue(0)
         self.worker = InstallerWorker(
@@ -633,11 +828,17 @@ class InstallerWindow(QDialog):
         self.worker.start()
 
     def start_uninstall(self):
-        target_dir = self.path_input.text().strip() or self.default_dir
+        raw_dir = self.path_input.text().strip() or self.default_dir
+        try:
+            canonical_dir = self.core.validate_uninstall_target(raw_dir)
+        except InstallerError as exc:
+            QMessageBox.warning(self, "Invalid Uninstall Target", str(exc))
+            return
+
         reply = QMessageBox.question(
             self,
             "Uninstall SpeedView",
-            f"Remove SpeedView and shortcuts from:\n{target_dir}?",
+            f"Remove SpeedView and shortcuts permanently from exact directory:\n{canonical_dir}?",
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
@@ -647,7 +848,7 @@ class InstallerWindow(QDialog):
         self.worker = InstallerWorker(
             self.core,
             mode="uninstall",
-            install_dir=target_dir,
+            install_dir=canonical_dir,
             desktop_shortcut=False,
             start_menu_shortcut=False,
             start_on_startup=False,

@@ -549,12 +549,27 @@ class SettingsDialog(QDialog):
                     if reply == QMessageBox.No:
                         return
 
+            from speedview.update.updater import UntrustedOriginError, validate_update_url
+            candidate_url = self.update_url_input.text().strip()
+            if candidate_url:
+                try:
+                    validate_update_url(candidate_url, allow_insecure_http=False)
+                except UntrustedOriginError as exc:
+                    raise ValueError(f"Invalid Update URL: {exc}") from exc
+
             self._update_settings()
 
             try:
                 self.settings.save()
             except Exception as e:
                 raise ValueError(f"Failed to save settings: {str(e)}")
+
+            if not apply_startup_setting(bool(self.settings.start_on_startup)):
+                QMessageBox.warning(
+                    self,
+                    "Startup Registration Warning",
+                    "Settings were saved, but OS startup registration could not be updated.",
+                )
 
             super().accept()
         except ValueError as e:
@@ -564,6 +579,7 @@ class SettingsDialog(QDialog):
 
     def _update_settings(self):
         """Update settings from UI values."""
+        from speedview.config.config import DEFAULT_UPDATE_URL
         auto_select = self.auto_select_checkbox.isChecked()
         self.settings.auto_select_interface = auto_select
 
@@ -585,29 +601,31 @@ class SettingsDialog(QDialog):
         self.settings.show_upload_speed = self.show_upload_speed_checkbox.isChecked()
         self.settings.enable_notifications = self.enable_notifications_checkbox.isChecked()
         self.settings.notification_threshold = self.notification_threshold.value()
-        self.settings.update_url = self.update_url_input.text().strip()
-        apply_startup_setting(bool(self.settings.start_on_startup))
+        self.settings.update_url = self.update_url_input.text().strip() or DEFAULT_UPDATE_URL
 
     def save_settings(self):
-        """Save dialog values back to settings object."""
+        """Save dialog values back to settings object and sync OS startup registration."""
         self._update_settings()
         self.settings.save()
+        apply_startup_setting(bool(self.settings.start_on_startup))
 
     def restore_defaults(self):
-        """Restore default settings."""
+        """Restore default settings, save immediately, and synchronize OS startup registration."""
         reply = QMessageBox.question(
             self,
             "Restore Defaults",
-            "Are you sure you want to restore all settings to their default values?",
+            "Restore all settings to default values and save immediately?",
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
             self.settings.restore_defaults()
+            self.settings.save()
+            apply_startup_setting(bool(self.settings.start_on_startup))
             self.load_settings()
             QMessageBox.information(
                 self,
                 "Defaults Restored",
-                "All settings have been restored to default values.",
+                "All settings have been restored to default values and saved.",
             )
 
     def start_update(self):

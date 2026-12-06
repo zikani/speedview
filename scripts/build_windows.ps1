@@ -12,7 +12,7 @@ try {
 
     Write-Host "==> Checking Python & installing dependencies..." -ForegroundColor Cyan
     & $PythonExe -m pip install --upgrade pip
-    & $PythonExe -m pip install -r requirements.txt
+    & $PythonExe -m pip install -r requirements-dev.txt
 
     Write-Host "==> Running bytecode check and unit tests..." -ForegroundColor Cyan
     & $PythonExe -m compileall -q main.py installer.py speedview tests

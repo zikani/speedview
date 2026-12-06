@@ -49,8 +49,11 @@ class WindowsErrorHandler:
         if not IS_WINDOWS:
             return False
         if not WindowsErrorHandler.check_admin():
+            import subprocess
+            args = sys.argv if not getattr(sys, "frozen", False) else sys.argv[1:]
+            params = subprocess.list2cmdline(args)
             ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", sys.executable, " ".join(sys.argv), None, 1
+                None, "runas", sys.executable, params, None, 1
             )
             return True
         return False

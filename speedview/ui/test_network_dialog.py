@@ -81,6 +81,13 @@ class TestNetworkDialog(QWidget):
         self.upload_speed = upload_speed
         self.update_display(self.status, download_speed, upload_speed)
 
+    def show_partial_results(self, download_speed, error_message="Upload failed"):
+        """Display partial speed test results when download succeeded but upload failed."""
+        self.status = f"Partial: {error_message}"
+        self.download_speed = download_speed
+        self.upload_speed = 0.0
+        self.update_display(self.status, download_speed, 0.0)
+
     def show_failure(self, message="Test Failed"):
         """Display a failure message in the SVG dialog."""
         self.status = message

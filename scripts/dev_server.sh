@@ -89,12 +89,13 @@ sleep 1
 openbox >/tmp/openbox.log 2>&1 &
 PIDS+=($!)
 
-x11vnc -display :99 -forever -nopw -shared -rfbport 5900 >/tmp/x11vnc.log 2>&1 &
+# Dev-only AI Studio virtual display bridge (never packaged into production SpeedView binaries)
+x11vnc -display :99 -localhost -listen 127.0.0.1 -forever -nopw -shared -rfbport 5900 >/tmp/x11vnc.log 2>&1 &
 PIDS+=($!)
 sleep 0.5
 
-python3 -u "$APP_DIR/main.py" >/tmp/speedview.log 2>&1 &
+SPEEDVIEW_DISABLE_DEV_VNC=1 python3 -u "$APP_DIR/main.py" >/tmp/speedview.log 2>&1 &
 PIDS+=($!)
 
 echo "SpeedView dev server streaming DISPLAY=:99 on port 3000 via noVNC..."
-websockify --web=/usr/share/novnc 3000 localhost:5900
+websockify --web=/usr/share/novnc 3000 127.0.0.1:5900

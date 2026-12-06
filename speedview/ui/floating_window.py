@@ -113,11 +113,17 @@ class FloatingWindow(QWidget):
 
     def on_speed_updated(self, download_speed, upload_speed):
         """Slot to handle speed updates from controller in a thread-safe way."""
-        self.update_display((download_speed, upload_speed))
+        try:
+            self.update_display((download_speed, upload_speed))
+        except RuntimeError:
+            pass
 
     def on_connection_updated(self, status, strength):
         """Slot to handle connection status updates from network controller."""
-        self.update_display()
+        try:
+            self.update_display()
+        except RuntimeError:
+            pass
 
     def showEvent(self, event):
         self.position_in_corner()
@@ -162,5 +168,17 @@ class FloatingWindow(QWidget):
 
     def closeEvent(self, event):
         self.update_timer.stop()
+        speed_sig = getattr(self.speed_controller, 'speed_updated', None)
+        if speed_sig is not None and hasattr(speed_sig, 'disconnect'):
+            try:
+                speed_sig.disconnect(self.on_speed_updated)
+            except (TypeError, RuntimeError):
+                pass
+        conn_sig = getattr(self.network_controller, 'connection_updated', None)
+        if conn_sig is not None and hasattr(conn_sig, 'disconnect'):
+            try:
+                conn_sig.disconnect(self.on_connection_updated)
+            except (TypeError, RuntimeError):
+                pass
         self.closed.emit()
         event.accept()

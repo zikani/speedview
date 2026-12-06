@@ -8,10 +8,16 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QShortcut,
     QApplication,
+    QSystemTrayIcon,
 )
 from PyQt5.QtSvg import QSvgWidget
 from PyQt5.QtCore import Qt, QTimer, QPoint, QByteArray, pyqtSignal
 from PyQt5.QtGui import QKeySequence, QMouseEvent
+
+try:
+    from PyQt5 import sip as _qt_sip
+except ImportError:
+    _qt_sip = None
 
 from speedview.ui.resources.svg_templates import MAIN_SVG_TEMPLATE
 from speedview.ui.settings_dialog import SettingsDialog
@@ -59,6 +65,7 @@ class MainWindow(QWidget):
         self._suppress_child_float = False
         self._checking_updates = False
         self._pending_updater = None
+        self._update_thread = None
         self._svg_initialized = False
         self._last_svg_state = None
 
@@ -150,29 +157,56 @@ class MainWindow(QWidget):
         QShortcut(QKeySequence("Ctrl+H"), self, self.open_data_usage)
         QShortcut(QKeySequence("Esc"), self, self.hide_if_floating)
 
+    @staticmethod
+    def _is_alive(obj):
+        if obj is None:
+            return False
+        if _qt_sip is not None:
+            try:
+                return not _qt_sip.isdeleted(obj)
+            except TypeError:
+                return True
+        return True
+
+    def _is_system_tray_available(self):
+        if self.tray is not None and not isinstance(self.tray, SystemTray):
+            return True
+        try:
+            return bool(QSystemTrayIcon.isSystemTrayAvailable())
+        except Exception:
+            return False
+
     def init_system_tray(self):
-        """Initialize system tray icon if enabled"""
-        if self.settings.minimize_to_tray and self.tray is None:
+        """Initialize system tray icon if enabled and tray host exists."""
+        if self.settings.minimize_to_tray and self.tray is None and self._is_system_tray_available():
             self.tray = SystemTray(self)
             if hasattr(self.tray, 'show'):
                 self.tray.show()
 
     def ensure_tray_visible(self):
-        """Ensure a system tray icon is initialized and visible for background operation."""
+        """Ensure a system tray icon is initialized and visible when a tray host exists."""
+        if not self._is_system_tray_available():
+            return False
         if self.tray is None:
             self.tray = SystemTray(self)
         if hasattr(self.tray, 'show'):
             self.tray.show()
+        return True
 
     def minimize_to_tray(self):
-        """Minimize MainWindow directly to the system tray."""
-        self.ensure_tray_visible()
-        self.hide()
+        """Minimize MainWindow to tray, or fall back to visible Float mode if no tray host exists."""
+        if self.ensure_tray_visible():
+            self.hide()
+        else:
+            logging.warning("System tray unavailable; keeping Float window visible instead of hiding.")
+            self.toggle_float_mode(force=True)
 
     def on_bytes_transferred(self, delta_recv, delta_sent):
-        """Persist real byte deltas to DataUsageTracker and refresh open DataUsageDialog."""
+        """Persist estimated byte deltas to DataUsageTracker and refresh open DataUsageDialog."""
+        if self._force_quit or self.data_usage_tracker is None:
+            return
         self.data_usage_tracker.record_traffic(delta_recv, delta_sent)
-        if self._usage_dialog is not None and self._usage_dialog.isVisible():
+        if self._is_alive(self._usage_dialog) and self._usage_dialog.isVisible():
             self._usage_dialog.refresh_display()
 
     def _get_real_connection_info(self):
@@ -414,6 +448,16 @@ class MainWindow(QWidget):
                 pass
             self.network_controller.speed_test_complete.connect(self._on_test_dialog_result)
 
+        if hasattr(self.network_controller, 'speed_test_partial'):
+            try:
+                self.network_controller.speed_test_partial.disconnect(self._on_test_dialog_partial)
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                self.network_controller.speed_test_partial.connect(self._on_test_dialog_partial)
+            except RuntimeError:
+                pass
+
         if hasattr(self.network_controller, 'speed_test_failed'):
             try:
                 self.network_controller.speed_test_failed.disconnect(self._on_test_dialog_failed)
@@ -437,6 +481,11 @@ class MainWindow(QWidget):
                 self.network_controller.speed_test_complete.disconnect(self._on_test_dialog_result)
             except (TypeError, RuntimeError):
                 pass
+        if hasattr(self.network_controller, 'speed_test_partial'):
+            try:
+                self.network_controller.speed_test_partial.disconnect(self._on_test_dialog_partial)
+            except (TypeError, RuntimeError):
+                pass
         if hasattr(self.network_controller, 'speed_test_failed'):
             try:
                 self.network_controller.speed_test_failed.disconnect(self._on_test_dialog_failed)
@@ -444,19 +493,29 @@ class MainWindow(QWidget):
                 pass
 
     def _on_test_dialog_progress(self, status, download_speed, upload_speed):
-        if self._test_dialog is not None and self._test_dialog.isVisible():
+        if self._force_quit or not self._is_alive(self._test_dialog):
+            return
+        if self._test_dialog.isVisible():
             self._test_dialog.update_display(status, download_speed, upload_speed)
 
     def _on_test_dialog_result(self, download_speed, upload_speed):
-        if self._test_dialog is not None:
+        if not self._force_quit and self._is_alive(self._test_dialog):
             if download_speed == 0 and upload_speed == 0:
                 self._test_dialog.show_failure()
             else:
                 self._test_dialog.show_results(download_speed, upload_speed)
         self._disconnect_test_signals()
 
+    def _on_test_dialog_partial(self, download_speed, upload_speed, warning_msg):
+        if not self._force_quit and self._is_alive(self._test_dialog):
+            if hasattr(self._test_dialog, 'show_partial_results'):
+                self._test_dialog.show_partial_results(download_speed, warning_msg)
+            else:
+                self._test_dialog.show_failure(warning_msg)
+        self._disconnect_test_signals()
+
     def _on_test_dialog_failed(self, error_msg):
-        if self._test_dialog is not None:
+        if not self._force_quit and self._is_alive(self._test_dialog):
             msg = str(error_msg).splitlines()[0] if error_msg else "Test Failed"
             self._test_dialog.show_failure(msg)
         self._disconnect_test_signals()
@@ -496,17 +555,23 @@ class MainWindow(QWidget):
             self.show()
 
     def _on_child_closed_open_float(self):
-        """Closing any secondary window opens the Float gadget instead of stranding or quitting."""
+        """Closing any secondary window opens the Float gadget unless shutting down."""
         if self._force_quit or self._suppress_child_float:
             return
         self.ensure_tray_visible()
         self.toggle_float_mode(force=True)
 
     def _on_floating_closed(self):
-        """When Float widget is closed, minimize to tray and keep running in background."""
+        """When Float widget is closed, minimize to tray if available, or restore MainWindow."""
         self.floating_window = None
         self.settings.is_floating = False
-        self.ensure_tray_visible()
+        if self._force_quit or self._suppress_child_float:
+            return
+        if not self.ensure_tray_visible():
+            # No tray host available: keep MainWindow accessible instead of stranding in background
+            self.show()
+            self.activateWindow()
+            self.raise_()
 
     def _on_floating_expand(self):
         self.settings.is_floating = False
@@ -530,39 +595,78 @@ class MainWindow(QWidget):
             app.quit()
 
     def closeEvent(self, event):
-        """Closing MainWindow switches to the Float widget instead of quitting, unless force_quit."""
+        """Honor close_to_tray setting; shut down workers, timers, and SQLite tracker on exit."""
         self.settings.window_size = [self.width(), self.height()]
         self.settings.window_position = [self.x(), self.y()]
         try:
             self.settings.save()
         except Exception as e:
-            logging.warning(f"Could not save settings on close: {e}")
+            logging.warning("Could not save settings on close: %s", e)
 
         if not self._force_quit:
-            event.ignore()
-            self.ensure_tray_visible()
-            self.toggle_float_mode(force=True)
-            return
+            if not bool(getattr(self.settings, 'close_to_tray', True)):
+                self._force_quit = True
+                self._suppress_child_float = True
+            else:
+                event.ignore()
+                self.ensure_tray_visible()
+                self.toggle_float_mode(force=True)
+                return
 
         self._suppress_child_float = True
         if hasattr(self, 'connection_timer'):
-            self.connection_timer.stop()
+            try:
+                self.connection_timer.stop()
+            except RuntimeError:
+                pass
         if hasattr(self, 'update_timer'):
-            self.update_timer.stop()
-        try:
-            if hasattr(self.speed_controller, 'timer') and hasattr(self.speed_controller.timer, 'stop'):
-                self.speed_controller.timer.stop()
-        except RuntimeError:
-            pass
+            try:
+                self.update_timer.stop()
+            except RuntimeError:
+                pass
+
+        self._disconnect_test_signals()
+
+        if hasattr(self.speed_controller, 'stop'):
+            try:
+                self.speed_controller.stop(timeout=2.0)
+            except Exception as e:
+                logging.warning("Error stopping speed controller: %s", e)
+        else:
+            try:
+                if hasattr(self.speed_controller, 'timer') and hasattr(self.speed_controller.timer, 'stop'):
+                    self.speed_controller.timer.stop()
+            except RuntimeError:
+                pass
+
+        if hasattr(self.network_controller, 'stop'):
+            try:
+                self.network_controller.stop(timeout=2.0)
+            except Exception as e:
+                logging.warning("Error stopping network controller: %s", e)
+
+        if self._update_thread is not None and self._update_thread.is_alive():
+            self._update_thread.join(timeout=1.5)
+
+        if self.data_usage_tracker is not None and hasattr(self.data_usage_tracker, 'close'):
+            try:
+                self.data_usage_tracker.close()
+            except Exception as e:
+                logging.warning("Error closing data usage tracker: %s", e)
+
         if self.tray is not None and hasattr(self.tray, 'hide'):
             self.tray.hide()
-        if self.floating_window:
+        if self._is_alive(self.floating_window):
             self.floating_window.close()
-        if self._usage_dialog:
+        if self._is_alive(self._usage_dialog):
             self._usage_dialog.close()
-        if self._test_dialog:
+        if self._is_alive(self._test_dialog):
             self._test_dialog.close()
         event.accept()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def start_background_update_check(self, force=False):
         """Check GitHub Releases in the background (throttled to every 3 days)."""
@@ -579,25 +683,31 @@ class MainWindow(QWidget):
 
         def _worker():
             try:
+                if self._force_quit:
+                    return
                 updater = UpdateChecker(settings=self.settings)
-                if not updater.check_for_updates(force=force):
+                if not updater.check_for_updates(force=force) or self._force_quit:
                     return
                 if not updater.download_url or updater.download_url == updater.release_page_url:
                     return
                 staged_path = updater.download_update()
-                if staged_path:
+                if staged_path and not self._force_quit:
                     self._pending_updater = updater
-                    self.background_update_ready.emit(str(updater.latest_version or ""), staged_path)
+                    try:
+                        self.background_update_ready.emit(str(updater.latest_version or ""), staged_path)
+                    except RuntimeError:
+                        pass
             except Exception as exc:
-                logging.warning(f"Background update check failed: {exc}")
+                logging.warning("Background update check failed: %s", exc)
             finally:
                 self._checking_updates = False
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._update_thread = threading.Thread(target=_worker, daemon=True)
+        self._update_thread.start()
 
     def _on_background_update_ready(self, latest_version, staged_path):
         """Apply downloaded background update when running as a packaged binary."""
-        if self._force_quit:
+        if self._force_quit or not self._is_alive(self):
             return
         if self.tray is not None and hasattr(self.tray, 'show_message'):
             self.tray.show_message(
@@ -610,7 +720,7 @@ class MainWindow(QWidget):
 
     def check_for_updates(self):
         """Check for software updates manually."""
-        update_dialog = UpdateDialog(self, settings=self.settings, force_check=True)
+        update_dialog = UpdateDialog(parent=self, settings=self.settings, force_check=True)
         update_dialog.exec_()
 
 

@@ -178,11 +178,11 @@ MAIN_SVG_TEMPLATE = """
   <text id="networkType" x="76" y="76" text-anchor="start" font-size="12" font-weight="500" fill="#8FA3C9">Detecting interface...</text>
   <text id="networkMeta" x="250" y="384" text-anchor="middle" font-size="11" fill="#6B7A9E"></text>
 
-  <!-- Real-time ping/latency badge next to speed gauge -->
+  <!-- Real-time TCP connect latency badge next to speed gauge -->
   <g id="pingBadge">
     <rect x="408" y="346" width="76" height="38" rx="10" fill="#FFFFFF" fill-opacity="0.05" stroke="#22D3EE" stroke-opacity="0.22" stroke-width="1"/>
-    <circle id="pingDot" cx="422" cy="358" r="3" fill="#2EE6A6"/>
-    <text x="429" y="361" text-anchor="start" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#8FA3C9">PING</text>
+    <circle id="pingDot" cx="420" cy="358" r="3" fill="#2EE6A6"/>
+    <text x="427" y="361" text-anchor="start" font-size="8.5" font-weight="700" letter-spacing="0.6" fill="#8FA3C9">TCP LAT</text>
     <text id="pingValue" x="446" y="377" text-anchor="middle" font-size="13" font-weight="700" fill="#2EE6A6">-- ms</text>
   </g>
 
@@ -426,7 +426,7 @@ DATA_USAGE_SVG_TEMPLATE = '''<svg width="520" height="480" viewBox="0 0 520 480"
 
   <!-- Header -->
   <text x="28" y="34" font-size="17" font-weight="700" letter-spacing="0.5" fill="#F2F6FF">DATA USAGE</text>
-  <text id="usageModeSubtitle" x="158" y="34" font-size="12" font-weight="500" fill="#6FA8C0">Daily Breakdown</text>
+  <text id="usageModeSubtitle" x="158" y="34" font-size="12" font-weight="500" fill="#6FA8C0">Daily Breakdown (Estimated)</text>
 
   <!-- Close X icon -->
   <g id="usageCloseX">

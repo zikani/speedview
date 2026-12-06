@@ -47,6 +47,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Start SpeedView automatically on Windows startup"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "..\..\dist\SpeedView\*"; DestDir: "{app}"; Excludes: "*.pdb,*.pyc,__pycache__,*.icns"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\speedview\ui\resources\speedview.ico"; DestDir: "{app}"; Flags: ignoreversion

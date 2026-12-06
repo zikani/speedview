@@ -1,5 +1,5 @@
 import sys
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QShortcut, QApplication
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QShortcut, QApplication, QMessageBox
 from PyQt5.QtSvg import QSvgWidget
 from PyQt5.QtCore import Qt, QByteArray, QTimer, pyqtSignal
 from PyQt5.QtGui import QKeySequence
@@ -63,7 +63,10 @@ class DataUsageDialog(QWidget):
             rows=rows,
             mode=self.mode,
         )
-        self.svg_widget.load(QByteArray(svg_content.encode("utf-8")))
+        try:
+            self.svg_widget.load(QByteArray(svg_content.encode("utf-8")))
+        except RuntimeError:
+            pass
 
     def handle_svg_mouse_press(self, event):
         if event.button() != Qt.LeftButton:
@@ -100,10 +103,18 @@ class DataUsageDialog(QWidget):
             event.accept()
             return
 
-        # RESET button (392..492, 130..160)
+        # RESET button (392..492, 130..160) -> requires user confirmation
         if 392 <= svg_x <= 492 and 130 <= svg_y <= 160:
-            self.tracker.clear_usage()
-            self.refresh_display()
+            reply = QMessageBox.question(
+                self,
+                "Reset Data Usage",
+                "Clear all recorded estimated data usage history?\n\nThis action cannot be undone.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply == QMessageBox.Yes:
+                self.tracker.clear_usage()
+                self.refresh_display()
             event.accept()
             return
 

@@ -44,7 +44,6 @@ excludes = [
     "matplotlib",
     "asyncio",
     "multiprocessing",
-    "psutil",
     "requests",
     "urllib3",
     "certifi",

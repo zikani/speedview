@@ -199,7 +199,9 @@ def update_test_network_svg(svg_template, status, download, upload):
 
     title = "Network Speed Test"
     display_status = raw_status
-    if "Complete" in raw_status:
+    if "Partial" in raw_status or ("Upload" in raw_status and "Failed" in raw_status):
+        title = "Partial Result"
+    elif "Complete" in raw_status:
         title = "Test Complete!"
         if raw_status == "Test Complete!":
             display_status = "Speed test finished"
@@ -341,7 +343,7 @@ def update_data_usage_svg(svg_template, daily_total_str, monthly_total_str, rows
     """Update DATA_USAGE_SVG_TEMPLATE with real daily/monthly totals and App | Data | Date rows."""
     from speedview.models.data_usage import format_bytes
 
-    subtitle = "Daily Breakdown" if mode == "daily" else "Monthly Breakdown"
+    subtitle = "Daily Breakdown (Estimated)" if mode == "daily" else "Monthly Breakdown (Estimated)"
     updated = re.sub(
         r'<text id="usageModeSubtitle".*?>.*?</text>',
         f'<text id="usageModeSubtitle" x="158" y="34" font-size="12" font-weight="500" fill="#6FA8C0">{subtitle}</text>',

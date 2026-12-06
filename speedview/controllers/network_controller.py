@@ -1,3 +1,5 @@
+import json
+import logging
 import os
 import platform
 import re
@@ -11,14 +13,19 @@ import psutil
 from PyQt5.QtCore import QObject, pyqtSignal
 
 
+class SpeedTestCancelledError(RuntimeError):
+    """Raised when an active network speed test is cancelled or stopped."""
+
+
 class _ChunkedUploadReader:
     """File-like stream wrapper that generates payload chunks and reports real-time upload speed."""
 
-    def __init__(self, total_bytes, chunk_size=65536, on_progress=None):
+    def __init__(self, total_bytes, chunk_size=65536, on_progress=None, cancel_event=None):
         self.total_bytes = int(total_bytes)
         self.chunk_size = int(chunk_size)
         self.bytes_sent = 0
         self.on_progress = on_progress
+        self.cancel_event = cancel_event
         self._chunk = b"\x55" * self.chunk_size
         self._start_time = None
         self._last_report = 0.0
@@ -27,6 +34,8 @@ class _ChunkedUploadReader:
         return self.total_bytes
 
     def read(self, size=-1):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise SpeedTestCancelledError("Speed test cancelled")
         if self._start_time is None:
             self._start_time = time.perf_counter()
         remaining = self.total_bytes - self.bytes_sent
@@ -51,13 +60,16 @@ class _ChunkedUploadReader:
 
 
 class NetworkController(QObject):
-    """Handles network connectivity, real interface detection, and speed testing"""
+    """Handles network connectivity, route-aware interface detection, TCP connect latency, and speed testing."""
+
+    LATENCY_METHOD = "TCP Connect (Port 53)"
 
     connection_updated = pyqtSignal(str, int)  # status, signal_strength
     signal_strength_updated = pyqtSignal(int)  # signal_strength (0-100)
     latency_updated = pyqtSignal(object)  # latency_ms (int or None)
     speed_test_progress = pyqtSignal(str, float, float)  # status, download_mbps, upload_mbps
     speed_test_complete = pyqtSignal(float, float)  # download_speed, upload_speed
+    speed_test_partial = pyqtSignal(float, float, str)  # download_speed, upload_speed, warning
     speed_test_failed = pyqtSignal(str)  # error_message
 
     DEFAULT_DOWNLOAD_URLS = (
@@ -76,92 +88,182 @@ class NetworkController(QObject):
         self.connection_status = "Checking..."
         self.signal_strength = 0
         self.latency_ms = None
+        self.latency_method = self.LATENCY_METHOD
         self.interface_details = {}
         self.updating = False
         self.testing = False
+        self.last_test_status = "idle"
+        self.last_upload_error = None
+
+        self._state_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._test_cancel_event = threading.Event()
+        self._conn_thread = None
+        self._test_thread = None
 
     def set_interface(self, interface_name):
         """Set preferred network interface for status/detail inspection."""
-        self.selected_interface = interface_name
-        self.interface_details = {}
+        with self._state_lock:
+            self.selected_interface = interface_name or None
+            self.interface_details = {}
         self.check_connection_status()
 
     def get_cached_interface_details(self, interface_name=None):
         """Return cached interface details if available, else compute and cache."""
         target = interface_name if interface_name is not None else self.selected_interface
-        if self.interface_details and (target is None or self.interface_details.get("interface") == target):
+        if self.interface_details and (
+            target is None
+            or self.interface_details.get("interface") == target
+        ):
             return self.interface_details
         self.interface_details = self.get_interface_details(target)
         return self.interface_details
 
     def check_connection_status(self):
-        """Check if network is connected in a background thread"""
-        try:
-            if self.updating:
+        """Check if network is connected in a tracked background thread."""
+        with self._state_lock:
+            if self.updating or self._stop_event.is_set():
                 return
             self.updating = True
-            thread = threading.Thread(target=self._check_connection_thread, daemon=True)
+            self._conn_thread = threading.Thread(
+                target=self._check_connection_thread,
+                daemon=True,
+            )
+            thread = self._conn_thread
+        try:
             thread.start()
         except Exception as e:
-            print(f"Error checking connection: {e}")
-            self.updating = False
+            logging.error("Error starting connection check thread: %s", e)
+            with self._state_lock:
+                self.updating = False
 
-    def _check_connection_thread(self):
-        """Thread to check connection status, real-time ping latency, and interface details"""
-        status = "Disconnected"
-        latency_ms = None
+    def _measure_tcp_connect_latency(self):
+        """Measure TCP connect setup latency to DNS port 53 (not ICMP echo ping)."""
         for host in ("8.8.8.8", "1.1.1.1"):
+            if self._stop_event.is_set():
+                return "Disconnected", None
             try:
                 t0 = time.perf_counter()
                 with socket.create_connection((host, 53), timeout=3):
                     t1 = time.perf_counter()
-                status = "Connected"
-                latency_ms = max(1, int(round((t1 - t0) * 1000.0)))
-                break
+                return "Connected", max(1, int(round((t1 - t0) * 1000.0)))
             except (TimeoutError, OSError):
                 continue
             except Exception as e:
-                print(f"Unexpected error during network check: {e}")
+                logging.warning("Unexpected error during TCP connect check to %s: %s", host, e)
                 continue
+        return "Disconnected", None
 
-        details = self.get_interface_details(self.selected_interface, connected=(status == "Connected"))
-        strength = details.get("signal_strength", 0)
-        latency_changed = latency_ms != self.latency_ms
+    def _check_connection_thread(self):
+        """Thread to check connection status, TCP connect latency, and interface details."""
+        try:
+            status, latency_ms = self._measure_tcp_connect_latency()
+            if self._stop_event.is_set():
+                return
 
-        changed = (
-            status != self.connection_status
-            or strength != self.signal_strength
-            or details != self.interface_details
-            or latency_changed
-        )
-        self.interface_details = details
-        self.latency_ms = latency_ms
+            details = self.get_interface_details(self.selected_interface, connected=(status == "Connected"))
+            strength = details.get("signal_strength", 0)
 
-        if latency_changed and hasattr(self, "latency_updated") and hasattr(self.latency_updated, "emit"):
-            self.latency_updated.emit(latency_ms)
+            with self._state_lock:
+                latency_changed = latency_ms != self.latency_ms
+                changed = (
+                    status != self.connection_status
+                    or strength != self.signal_strength
+                    or details != self.interface_details
+                    or latency_changed
+                )
+                self.interface_details = details
+                self.latency_ms = latency_ms
+                if changed:
+                    self.connection_status = status
+                    self.signal_strength = strength
 
-        if changed:
-            self.connection_status = status
-            self.signal_strength = strength
-            if hasattr(self.connection_updated, "emit"):
-                self.connection_updated.emit(status, strength)
-            if hasattr(self.signal_strength_updated, "emit"):
-                self.signal_strength_updated.emit(strength)
+            if self._stop_event.is_set():
+                return
 
-        self.updating = False
+            if latency_changed and hasattr(self, "latency_updated") and hasattr(self.latency_updated, "emit"):
+                self.latency_updated.emit(latency_ms)
+
+            if changed:
+                if hasattr(self.connection_updated, "emit"):
+                    self.connection_updated.emit(status, strength)
+                if hasattr(self.signal_strength_updated, "emit"):
+                    self.signal_strength_updated.emit(strength)
+        except Exception as exc:
+            logging.exception("Connection check worker error: %s", exc)
+        finally:
+            with self._state_lock:
+                self.updating = False
+
+    @staticmethod
+    def _detect_default_route_interface_linux(stats):
+        """Inspect /proc/net/route for default gateway interface."""
+        try:
+            with open("/proc/net/route", "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()[1:]
+            best_iface = None
+            best_metric = None
+            for line in lines:
+                cols = line.split()
+                if len(cols) < 8:
+                    continue
+                iface, dest, _gw, flags_hex, _ref, _use, metric = cols[:7]
+                flags_val = int(flags_hex, 16)
+                if dest == "00000000" and (flags_val & 0x2) and iface in stats and stats[iface].isup:
+                    m = int(metric)
+                    if best_metric is None or m < best_metric:
+                        best_metric = m
+                        best_iface = iface
+            return best_iface
+        except Exception:
+            return None
+
+    @staticmethod
+    def _detect_egress_interface_by_socket(stats, addrs):
+        """Determine outbound route local IP via unconnected UDP connect probe and match interface."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(0.2)
+                s.connect(("8.8.8.8", 53))
+                local_ip = s.getsockname()[0]
+            if local_ip and not local_ip.startswith("127."):
+                for iface, iface_addrs in addrs.items():
+                    stat = stats.get(iface)
+                    if not stat or not stat.isup:
+                        continue
+                    for a in iface_addrs:
+                        if a.family == socket.AF_INET and a.address == local_ip:
+                            return iface
+        except Exception:
+            pass
+        return None
 
     def _resolve_interface(self, interface_name=None):
-        """Pick selected interface if active/available, else best non-loopback active interface."""
+        """Pick selected interface if specified, or route-active default interface when automatic."""
         try:
-            stats = psutil.net_if_stats()
-            addrs = psutil.net_if_addrs()
+            stats = psutil.net_if_stats() or {}
+            addrs = psutil.net_if_addrs() or {}
         except Exception:
             return None, None, []
 
-        if interface_name and interface_name in stats:
-            return interface_name, stats[interface_name], addrs.get(interface_name, [])
+        if interface_name:
+            if interface_name in stats:
+                return interface_name, stats[interface_name], addrs.get(interface_name, [])
+            # Explicit interface missing: do not silently mask with another adapter
+            return None, None, []
 
-        # Prefer active non-loopback interface with an IPv4/IPv6 address
+        # 1. Linux routing table default gateway
+        if platform.system() == "Linux":
+            route_iface = self._detect_default_route_interface_linux(stats)
+            if route_iface and route_iface in stats:
+                return route_iface, stats[route_iface], addrs.get(route_iface, [])
+
+        # 2. Cross-platform UDP route probe to match actual egress IP
+        egress_iface = self._detect_egress_interface_by_socket(stats, addrs)
+        if egress_iface and egress_iface in stats:
+            return egress_iface, stats[egress_iface], addrs.get(egress_iface, [])
+
+        # 3. Active non-loopback interface with non-loopback IPv4/IPv6 address
         candidates = []
         for iface, stat in stats.items():
             flags = (stat.flags or "").lower()
@@ -181,7 +283,6 @@ class NetworkController(QObject):
             _, iface, stat, iface_addrs = candidates[0]
             return iface, stat, iface_addrs
 
-        # Fallback to any up interface
         for iface, stat in stats.items():
             if stat.isup:
                 return iface, stat, addrs.get(iface, [])
@@ -226,9 +327,8 @@ class NetworkController(QObject):
         if iface and os.path.exists(f"/sys/class/net/{iface}/wireless"):
             is_wifi = True
 
-        # Read /proc/net/wireless for signal quality
         try:
-            with open('/proc/net/wireless', 'r') as f:
+            with open('/proc/net/wireless', 'r', encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     if ":" in line and not line.startswith("Inter"):
                         if_name = line.split(":", 1)[0].strip()
@@ -246,7 +346,6 @@ class NetworkController(QObject):
         if not is_wifi and not ("wl" in (iface or "").lower() or "wi-fi" in (iface or "").lower() or "wifi" in (iface or "").lower()):
             return False, None, None, None
 
-        # Try iwgetid for SSID and frequency
         if shutil.which("iwgetid") and iface:
             try:
                 out = subprocess.check_output(["iwgetid", iface, "-r"], stderr=subprocess.DEVNULL, timeout=2).decode().strip()
@@ -258,14 +357,12 @@ class NetworkController(QObject):
             try:
                 freq_out = subprocess.check_output(["iwgetid", iface, "-f", "-r"], stderr=subprocess.DEVNULL, timeout=2).decode().strip()
                 if freq_out:
-                    # Output in Hz (e.g., 5180000000) or GHz
                     val = float(freq_out)
                     mhz = val / 1_000_000 if val > 100_000 else (val * 1000 if val < 100 else val)
                     band = self._freq_to_band(mhz)
             except Exception:
                 pass
 
-        # Try iw dev <iface> link
         if shutil.which("iw") and iface and (not ssid or not band or signal_pct is None):
             try:
                 out = subprocess.check_output(["iw", "dev", iface, "link"], stderr=subprocess.DEVNULL, timeout=2).decode()
@@ -284,7 +381,6 @@ class NetworkController(QObject):
             except Exception:
                 pass
 
-        # Try nmcli as fallback
         if shutil.which("nmcli") and (not ssid or not band or signal_pct is None):
             try:
                 out = subprocess.check_output(
@@ -322,7 +418,6 @@ class NetworkController(QObject):
         except Exception:
             return False, None, None, None
 
-        # Split blocks by "Name"
         blocks = re.split(r"\r?\n\s*\r?\n", out)
         for block in blocks:
             name_m = re.search(r"^\s*Name\s*:\s*(.+)$", block, re.MULTILINE)
@@ -389,7 +484,7 @@ class NetworkController(QObject):
             return int(stat.speed)
         if platform.system() == "Linux" and iface:
             try:
-                with open(f"/sys/class/net/{iface}/speed", "r") as f:
+                with open(f"/sys/class/net/{iface}/speed", "r", encoding="utf-8") as f:
                     val = int(f.read().strip())
                     if val > 0:
                         return val
@@ -406,6 +501,19 @@ class NetworkController(QObject):
             connected = self.connection_status == "Connected"
 
         if not iface or not stat:
+            if target_iface:
+                return {
+                    "interface": target_iface,
+                    "connection_type": "Adapter Unavailable",
+                    "ipv4": None,
+                    "ipv6": None,
+                    "link_speed_mbps": None,
+                    "ssid": None,
+                    "band": None,
+                    "signal_strength": 0,
+                    "available": False,
+                    "summary": f"Selected adapter '{target_iface}' unavailable",
+                }
             return {
                 "interface": None,
                 "connection_type": "Disconnected",
@@ -415,6 +523,7 @@ class NetworkController(QObject):
                 "ssid": None,
                 "band": None,
                 "signal_strength": 0,
+                "available": False,
                 "summary": "No active interface",
             }
 
@@ -455,7 +564,6 @@ class NetworkController(QObject):
         elif is_wifi:
             signal_strength = wifi_signal if wifi_signal is not None else 0
         else:
-            # Wired/active non-Wi-Fi link has full link signal when up and connected
             signal_strength = 100
 
         parts = []
@@ -481,6 +589,7 @@ class NetworkController(QObject):
             "ssid": ssid,
             "band": band,
             "signal_strength": signal_strength,
+            "available": True,
             "summary": " • ".join(parts),
         }
 
@@ -501,7 +610,8 @@ class NetworkController(QObject):
     ):
         """
         Fetch data from a remote test file and stream an upload payload to calculate
-        real-time download and upload speeds in Mbps.
+        real-time download and upload speeds in Mbps. Sets explicit status (`complete`
+        vs `partial`) if the upload phase fails so partial tests are never presented as full success.
         """
         dl_candidates = list(download_urls) if download_urls else list(self.DEFAULT_DOWNLOAD_URLS)
         ul_candidates = list(upload_urls) if upload_urls else list(self.DEFAULT_UPLOAD_URLS)
@@ -509,9 +619,14 @@ class NetworkController(QObject):
         download_mbps = 0.0
         upload_mbps = 0.0
         last_dl_error = None
+        self.last_test_status = "running"
+        self.last_upload_error = None
 
         # 1. Real-time streaming test-file download
         for url in dl_candidates:
+            if self._test_cancel_event.is_set():
+                self.last_test_status = "cancelled"
+                raise SpeedTestCancelledError("Speed test cancelled")
             try:
                 if progress_callback:
                     progress_callback("Connecting to test file...", 0.0, 0.0)
@@ -522,6 +637,9 @@ class NetworkController(QObject):
                     last_report = start
                     total_bytes = 0
                     for chunk in resp.iter_content(chunk_size=chunk_size):
+                        if self._test_cancel_event.is_set():
+                            self.last_test_status = "cancelled"
+                            raise SpeedTestCancelledError("Speed test cancelled")
                         if not chunk:
                             continue
                         total_bytes += len(chunk)
@@ -542,15 +660,21 @@ class NetworkController(QObject):
                         progress_callback("Download complete. Testing upload...", download_mbps, 0.0)
                     last_dl_error = None
                     break
+            except SpeedTestCancelledError:
+                raise
             except Exception as exc:
                 last_dl_error = exc
 
         if last_dl_error is not None:
+            self.last_test_status = "failed"
             raise RuntimeError(f"Download test failed: {last_dl_error}")
 
         # 2. Real-time streaming upload payload
         last_ul_error = None
         for url in ul_candidates:
+            if self._test_cancel_event.is_set():
+                self.last_test_status = "cancelled"
+                raise SpeedTestCancelledError("Speed test cancelled")
             try:
                 def _on_ul_progress(sent_bytes, live_ul_mbps):
                     if progress_callback:
@@ -561,6 +685,7 @@ class NetworkController(QObject):
                     total_bytes=upload_size_bytes,
                     chunk_size=chunk_size,
                     on_progress=_on_ul_progress,
+                    cancel_event=self._test_cancel_event,
                 )
                 ul_start = time.perf_counter()
                 headers = {"Content-Type": "application/octet-stream", "User-Agent": "SpeedView/1.0"}
@@ -570,50 +695,105 @@ class NetworkController(QObject):
                 upload_mbps = (reader.bytes_sent * 8.0) / (ul_elapsed * 1_000_000.0)
                 last_ul_error = None
                 break
+            except SpeedTestCancelledError:
+                raise
             except Exception as exc:
                 last_ul_error = exc
 
-        if last_ul_error is not None and progress_callback:
-            progress_callback("Upload endpoint unreachable", download_mbps, 0.0)
+        if last_ul_error is not None:
+            self.last_test_status = "partial"
+            self.last_upload_error = str(last_ul_error)
+            if progress_callback:
+                progress_callback("Download OK • Upload Failed", download_mbps, 0.0)
+            return download_mbps, 0.0
 
+        self.last_test_status = "complete"
+        self.last_upload_error = None
         return download_mbps, upload_mbps
 
+    def cancel_speed_test(self):
+        """Request cancellation of any active speed test worker."""
+        self._test_cancel_event.set()
+
+    def stop(self, timeout=2.0):
+        """Stop connection monitoring and cancel active speed tests, joining workers up to timeout."""
+        self._stop_event.set()
+        self._test_cancel_event.set()
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        for thread in (self._conn_thread, self._test_thread):
+            if thread is not None and thread.is_alive():
+                remaining = max(0.05, deadline - time.monotonic())
+                thread.join(timeout=remaining)
+
     def run_speed_test(self):
-        """Start a speed test in a background thread"""
-        if self.testing:
-            return
-        self.testing = True
-        thread = threading.Thread(target=self._speed_test_thread, daemon=True)
+        """Start a speed test in a tracked background thread."""
+        with self._state_lock:
+            if self.testing or self._stop_event.is_set():
+                return
+            self.testing = True
+            self._test_cancel_event.clear()
+            self._test_thread = threading.Thread(target=self._speed_test_thread, daemon=True)
+            thread = self._test_thread
         thread.start()
 
     def _emit_test_progress(self, status, download_mbps, upload_mbps):
-        if hasattr(self.speed_test_progress, "emit"):
+        if not self._stop_event.is_set() and hasattr(self.speed_test_progress, "emit"):
             self.speed_test_progress.emit(status, float(download_mbps), float(upload_mbps))
 
     def _speed_test_thread(self):
-        """Thread to run real-time HTTP test-file network speed test with fallbacks."""
+        """Thread to run real-time HTTP test-file network speed test with explicit partial handling."""
         try:
             download_speed, upload_speed = self.measure_file_speed(
                 progress_callback=self._emit_test_progress
             )
+            if self._stop_event.is_set() or self._test_cancel_event.is_set():
+                return
+            if self.last_test_status == "partial":
+                msg = f"Upload failed: {self.last_upload_error or 'endpoint unreachable'}"
+                if hasattr(self.speed_test_partial, "emit"):
+                    self.speed_test_partial.emit(download_speed, 0.0, msg)
+                elif hasattr(self.speed_test_failed, "emit"):
+                    self.speed_test_failed.emit(msg)
+                return
             if hasattr(self.speed_test_complete, "emit"):
                 self.speed_test_complete.emit(download_speed, upload_speed)
             return
+        except SpeedTestCancelledError:
+            self.last_test_status = "cancelled"
+            return
         except Exception as file_exc:
+            if self._stop_event.is_set() or self._test_cancel_event.is_set():
+                return
             try:
                 self._emit_test_progress("Trying Speedtest server...", 0.0, 0.0)
                 import speedtest
-                st = speedtest.Speedtest()
+                st = speedtest.Speedtest(timeout=12)
                 st.get_best_server()
+                if self._stop_event.is_set() or self._test_cancel_event.is_set():
+                    return
                 download_speed = st.download() / 1_000_000
+                if self._stop_event.is_set() or self._test_cancel_event.is_set():
+                    return
                 self._emit_test_progress("Testing upload...", download_speed, 0.0)
-                upload_speed = st.upload() / 1_000_000
+                try:
+                    upload_speed = st.upload() / 1_000_000
+                except Exception as ul_exc:
+                    self.last_test_status = "partial"
+                    self.last_upload_error = str(ul_exc)
+                    msg = f"Upload failed: {ul_exc}"
+                    if hasattr(self.speed_test_partial, "emit"):
+                        self.speed_test_partial.emit(download_speed, 0.0, msg)
+                    elif hasattr(self.speed_test_failed, "emit"):
+                        self.speed_test_failed.emit(msg)
+                    return
+                self.last_test_status = "complete"
                 if hasattr(self.speed_test_complete, "emit"):
                     self.speed_test_complete.emit(download_speed, upload_speed)
                 return
             except Exception as st_exc:
+                if self._stop_event.is_set() or self._test_cancel_event.is_set():
+                    return
                 try:
-                    import json
                     result = subprocess.run(
                         ['fast', '--json'],
                         capture_output=True,
@@ -623,16 +803,23 @@ class NetworkController(QObject):
                     if result.returncode == 0:
                         data = json.loads(result.stdout)
                         download_speed = float(data.get('downloadSpeed', 0))
-                        if hasattr(self.speed_test_complete, "emit"):
-                            self.speed_test_complete.emit(download_speed, 0.0)
+                        self.last_test_status = "partial"
+                        self.last_upload_error = "Upload not measured by fast-cli"
+                        msg = "Upload Failed / Not Measured (fast-cli)"
+                        if hasattr(self.speed_test_partial, "emit"):
+                            self.speed_test_partial.emit(download_speed, 0.0, msg)
+                        elif hasattr(self.speed_test_failed, "emit"):
+                            self.speed_test_failed.emit(msg)
                         return
                     err_msg = f"Speed test failed: {file_exc}; {st_exc}; fast-cli: {result.stderr}"
                 except Exception as fallback_e:
                     err_msg = f"Speed test failed: {file_exc}; {st_exc}; {fallback_e}"
+                self.last_test_status = "failed"
                 if hasattr(self.speed_test_failed, "emit"):
                     self.speed_test_failed.emit(err_msg)
         finally:
-            self.testing = False
+            with self._state_lock:
+                self.testing = False
 
     def get_connection_info(self, interface_name=None, use_cache=False):
         """Get real (connection_type, band_or_detail) for the active/selected interface."""
@@ -642,15 +829,14 @@ class NetworkController(QObject):
             else self.get_interface_details(interface_name)
         )
         conn_type = details["connection_type"]
-        if conn_type == "Disconnected":
-            return "Disconnected", "N/A"
+        if conn_type in ("Disconnected", "Adapter Unavailable"):
+            return conn_type, details.get("summary") or "N/A"
         if conn_type == "Wi-Fi":
             detail_parts = [p for p in (details.get("ssid"), details.get("band")) if p]
             if details.get("link_speed_mbps") and not detail_parts:
                 detail_parts.append(f"{details['link_speed_mbps']} Mbps")
             return "Wi-Fi", " • ".join(detail_parts) if detail_parts else (details.get("ipv4") or details.get("interface") or "Wi-Fi")
 
-        # Ethernet / Virtual / Loopback: show link speed and IP instead of fake WiFi/5GHz
         detail_parts = []
         if details.get("link_speed_mbps"):
             detail_parts.append(f"{details['link_speed_mbps']} Mbps")

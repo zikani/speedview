@@ -32,15 +32,15 @@
 | Area | Capabilities |
 | :--- | :--- |
 | **Frameless SVG Speedometer** | Deep-navy translucent rounded card with gradient active arc (`#22D3EE → #3B82F6 → #8B5CF6`), dynamic dial scaling, Download/Upload switching, and cogwheel gear settings trigger. |
-| **Real-Time Ping / Latency** | Live TCP RTT measurement (`#pingBadge`) next to the speed gauge displaying millisecond latency (`ms`) with health color states (green `≤ 50 ms`, cyan `≤ 120 ms`, amber `> 120 ms`, rose `-- ms` offline). |
+| **Real-Time TCP Latency** | Live TCP connect latency measurement (`#pingBadge`, labeled `TCP LAT` on port 53) next to the speed gauge displaying millisecond response (`ms`) with health color states (green `≤ 50 ms`, cyan `≤ 120 ms`, amber `> 120 ms`, rose `-- ms` offline). |
 | **Transparent Corner Float Pill** | Ultra-compact `136×40` semi-transparent glass widget showing **only signal bars and speed**, anchored automatically in the bottom-right screen corner whenever opened, with drag support plus `+` expand and `×` close-to-tray controls. |
-| **Real Interface Detection** | Automatically detects active **Ethernet**, **Wi-Fi** (real SSID, `2.4GHz` / `5GHz` / `6GHz` band, signal percentage), **Virtual**, or **Loopback** adapters with link speed and IPv4/IPv6 addresses across Linux, Windows, and macOS. |
-| **Live File Speed Testing** | Real-time streaming download and chunked upload throughput test (`NetworkController.measure_file_speed`) against public CDN endpoints with `speedtest-cli` and `fast-cli` fallbacks. |
-| **SQLite Data Usage (`App \| Data \| Date`)** | Per-process socket traffic attribution persisted in `data_usage.db`, presented in a frameless SVG window with `DAILY` / `MONTHLY` breakdowns and `RESET`. |
-| **Modern Settings & Shortcuts** | High-contrast dark-navy Settings dialog with interface selector (`Auto-select` or manual), **Start SpeedView automatically on system startup**, one-click **Create Desktop Shortcut**, units (`Mbps`, `MB/s`, `Kbps`), alerts, and update controls. |
-| **Background GitHub Auto-Updater** | Checks GitHub Releases **once every 3 days**, aggregates **all released version changelogs & features**, downloads OS-matching `onedir` `.zip` updates into a temp folder, and launches a detached Python helper (with UAC elevation on protected `Program Files` paths) to replace files cleanly and restart. |
-| **GUI Installer / Uninstaller (Inno Setup)** | Installs SpeedView cleanly to `C:\Program Files\SpeedView` (`onedir` layout) via Inno Setup (`SpeedView-Installer-x64.exe`) or the PyQt5 `SpeedView-Setup` wizard with bundled app icons (`speedview.ico`/`speedview.png`/`speedview.icns`), Start Menu, Desktop shortcut, and Apps & Features uninstaller. |
-| **System Tray Background Daemon** | Keeps tracking speed and app data usage continuously in the background with a dynamic speed badge icon, synced tooltip, quick menu actions, and threshold alerts. |
+| **Route-Aware Interface Detection** | Automatically resolves the active default-route interface (**Ethernet**, **Wi-Fi** SSID/`2.4GHz`/`5GHz`/`6GHz`/signal%, **Virtual**, or **Loopback**) with link speed and IPv4/IPv6 addresses across Linux, Windows, and macOS, showing explicit adapter unavailability when a pinned adapter disconnects. |
+| **Live File Speed Testing** | Real-time streaming download and chunked upload throughput test (`NetworkController.measure_file_speed`) against public CDN endpoints with `speedtest-cli` and `fast-cli` fallbacks and explicit partial-result reporting if upload fails. |
+| **SQLite Data Usage (Estimated)** | **Estimated** per-process socket-weighted traffic attribution persisted in `data_usage.db` (`0o600`), presented in a frameless SVG window (`DAILY` / `MONTHLY`) with confirmation before `RESET`. |
+| **Modern Settings & Shortcuts** | High-contrast dark-navy Settings dialog with schema validation, interface selector (`Auto-select` or manual), OS startup sync, one-click **Create Desktop Shortcut**, units (`Mbps`, `MB/s`, `Kbps`), alerts, and HTTPS update controls. |
+| **Signed GitHub Auto-Updater** | Checks trusted HTTPS GitHub Releases **once every 3 days**, merges **all released version changelogs & features**, verifies Ed25519 signatures over `SpeedView-checksums.sha256` + `SpeedView-checksums.sha256.sig` before extraction, and applies transactional swaps with automatic rollback. |
+| **GUI Installer / Uninstaller (Inno Setup)** | Installs SpeedView cleanly to `C:\Program Files\SpeedView` (`onedir` layout) via Inno Setup (`SpeedView-Installer-x64.exe`) or the PyQt5 `SpeedView-Setup` wizard with install manifest checks, Desktop/Start Menu shortcuts, and clean `_internal` upgrades. |
+| **System Tray & Preview Isolation** | Keeps tracking continuously in the system tray (or falls back cleanly on desktop environments without a tray host), while isolating the headless noVNC preview (`scripts/dev_server.sh`) strictly to dev runs outside frozen builds. |
 
 ---
 
@@ -72,7 +72,8 @@
 
 - **Python**: `3.8+` (CI & PyInstaller builds run on **Python 3.11**)
 - **Operating Systems**: Windows 10/11, Linux (X11 / XWayland), macOS
-- **Python Packages** (`requirements.txt`): `PyQt5`, `psutil`, `requests`, `speedtest-cli`, `packaging`, `pyinstaller` (plus `pywin32`, `winshell` automatically gated to `win32`)
+- **Runtime Packages** (`requirements.txt`): `PyQt5`, `psutil`, `requests`, `speedtest-cli`, `packaging`, `cryptography` (plus `pywin32`, `winshell` automatically gated to `win32`)
+- **Build & QA Packages** (`requirements-dev.txt`): `pyinstaller`, `pyinstaller-hooks-contrib`, `Pillow`, `ruff`, `bandit`, `pip-audit`, `coverage`
 
 On Debian/Ubuntu Linux, ensure Qt5 XCB/SVG runtime libraries are installed:
 ```bash
@@ -150,7 +151,7 @@ scripts\build_windows.bat
 .\scripts\build_windows.ps1
 
 # Option 3: Manual PyInstaller + GUI Setup build
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 pyinstaller --noconfirm --clean speedview.spec
 pyinstaller --noconfirm --clean speedview_installer.spec
 ```
@@ -159,7 +160,7 @@ pyinstaller --noconfirm --clean speedview_installer.spec
 To package an extracted bundle and GUI Setup binary locally on Linux or macOS:
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 pyinstaller --noconfirm --clean speedview.spec
 pyinstaller --noconfirm --clean speedview_installer.spec
 ```
@@ -209,8 +210,9 @@ python -m unittest discover -s tests -v
 ## Troubleshooting
 
 1. **Linux headless / Wayland Qt errors**: Install `python3-pyqt5.qtsvg`, `libxcb-xinerama0`, `libxkbcommon-x11-0`, and `libgl1`, or run headless under `xvfb-run -a`.
-2. **Offline or blocked speed test endpoints**: `NetworkController` tries live streaming HTTP endpoints first, then falls back cleanly to `speedtest-cli` and `fast-cli`, displaying status inside the SVG dialog.
-3. **Unattributed background bytes in Data Usage**: Inspecting other users' socket PIDs on Linux/macOS may require elevated privileges; unmatched traffic is grouped safely under `System / Other`.
+2. **Offline or blocked speed test endpoints**: `NetworkController` tries live streaming HTTP endpoints first, then falls back cleanly to `speedtest-cli` and `fast-cli`, reporting partial results when download succeeds but upload endpoints are blocked.
+3. **Estimated Data Usage attribution**: Per-process traffic totals are weighted proportionally by active TCP/UDP socket counts (`attribution_method = 'socket_count_weighted_estimate'`); inspecting other users' socket PIDs on Linux/macOS may require elevated privileges, with remaining bytes grouped safely under `System / Other`.
+4. **Remote browser dev preview**: Headless preview tooling (`scripts/dev_server.sh`) runs `x11vnc` bound strictly to `127.0.0.1:5900` behind `websockify` and is never launched inside packaged `PyInstaller` builds.
 
 ---
 

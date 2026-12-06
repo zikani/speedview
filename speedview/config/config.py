@@ -7,13 +7,13 @@ APP_VERSION = "1.0.9"
 
 APP_FEATURES = [
     "Frameless translucent SVG speedometer with Download/Upload scale and gear Settings button",
-    "Real-time Ping / Latency badge (ms) displayed alongside the main gauge",
+    "Real-time TCP connect latency badge (ms, port 53) displayed alongside the main gauge",
     "Transparent corner Float pill (136x40) displaying live signal strength and speed",
-    "Automatic interface detection (Ethernet, Wi-Fi SSID/band, Virtual, Loopback, link speed, IPv4/IPv6)",
-    "Live HTTP file streaming speed test with speedtest-cli and fast-cli fallbacks",
-    "Per-app SQLite Data Usage tracker (App | Data | Date) with Daily & Monthly reports",
-    "Background system tray daemon, OS autostart (Windows/Linux/macOS), and close-to-Float workflow",
-    "3-day rate-limited GitHub Releases background auto-updater with temp .zip staging & helper restart",
+    "Route-aware interface detection (Ethernet, Wi-Fi SSID/band, Virtual, Loopback, link speed, IPv4/IPv6)",
+    "Live HTTP file streaming speed test with speedtest-cli and fast-cli fallbacks and partial-result reporting",
+    "Estimated socket-weighted per-app SQLite Data Usage tracker (App | Data | Date) with Daily & Monthly reports",
+    "Background system tray daemon, OS autostart (Windows/Linux/macOS), and configurable close-to-tray Float workflow",
+    "Signed SHA-256 GitHub Releases auto-updater with staged transactional replacement & rollback",
 ]
 
 CURRENT_CHANGELOG = [
@@ -131,10 +131,35 @@ DEFAULT_UPDATE_URL = "https://api.github.com/repos/zikani/speedview/releases/lat
 DEFAULT_RELEASES_API_URL = "https://api.github.com/repos/zikani/speedview/releases"
 DEFAULT_RELEASES_PAGE_URL = "https://github.com/zikani/speedview/releases"
 
-# File paths
+# Trusted HTTPS origins permitted for update metadata, manifests, signatures, and binary downloads
+TRUSTED_UPDATE_HOSTS = (
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+    "github-releases.githubusercontent.com",
+)
+
+# Ed25519 PEM public key used to verify signed SpeedView-checksums.sha256.sig release manifests.
+# Configure this public key alongside the GitHub Actions RELEASE_SIGNING_PRIVATE_KEY secret.
+# When empty, signature verification fails closed unless an explicit trusted public key is supplied.
+RELEASE_SIGNING_PUBLIC_KEY_PEM = ""
+
+# Download & archive extraction safety quotas
+MAX_UPDATE_DOWNLOAD_BYTES = 200 * 1024 * 1024
+MAX_UPDATE_ENTRY_BYTES = 150 * 1024 * 1024
+MAX_UPDATE_UNCOMPRESSED_BYTES = 600 * 1024 * 1024
+MAX_UPDATE_ZIP_ENTRIES = 5000
+MAX_UPDATE_COMPRESSION_RATIO = 50
+
+# Canonical configuration & runtime storage paths
 _CONFIG_BASE_DIR = os.getenv("APPDATA") or os.getenv("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-CONFIG_FILE = os.path.join(_CONFIG_BASE_DIR, "NetworkSpeedMeter", "network_speed_meter.conf")
-RELEASES_CACHE_FILE = os.path.join(_CONFIG_BASE_DIR, "NetworkSpeedMeter", "releases_cache.json")
+CONFIG_DIR = os.path.join(_CONFIG_BASE_DIR, "NetworkSpeedMeter")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "network_speed_meter.conf")
+RELEASES_CACHE_FILE = os.path.join(CONFIG_DIR, "releases_cache.json")
+DATA_USAGE_DB_FILE = os.path.join(CONFIG_DIR, "data_usage.db")
+UPDATE_DIAGNOSTIC_LOG = os.path.join(CONFIG_DIR, "updater.log")
 TEMP_SVG_FILE = "temp_speedometer.svg"
 
 # UI Constants
