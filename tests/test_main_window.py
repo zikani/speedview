@@ -1,7 +1,9 @@
 import unittest
+from unittest.mock import patch
+
+import speedview.ui.main_window
 from speedview.ui.main_window import MainWindow
 from speedview.models.settings import Settings
-from speedview.controllers.speed_controller import SpeedController
 from speedview.controllers.network_controller import NetworkController
 from PyQt5.QtWidgets import QApplication
 import sys
@@ -43,9 +45,6 @@ class DummySystemTray:
         pass
     def update_icon(self, *args, **kwargs):
         pass
-
-import speedview.ui.main_window
-from unittest.mock import patch
 
 
 class TestMainWindowButtons(unittest.TestCase):
