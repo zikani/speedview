@@ -18,7 +18,7 @@ No application code was changed as part of this audit. This plan is committed on
 
 ## Executive assessment
 
-The most urgent issue is the virtual-display bootstrap in `main.py`: when activated in a headless environment, it starts x11vnc with `-nopw` and no explicit loopback-only bind. This can expose an unauthenticated interactive desktop on port 5900. The repository's `scripts/dev_server.sh` also deliberately starts the same no-password VNC service and publishes a websockify endpoint. This must be treated as a deployment security boundary, not as harmless UI plumbing.
+The most urgent application issues are in the updater: it trusts remote release asset names as filesystem paths and installs packages without authenticated artifact-integrity verification. The repository also contains a development-only VNC/noVNC workflow used inside Google AI Studio. The maintainer confirmed that this workflow is accessed through an authenticated AI Studio preview URL. Accordingly, VNC is not classified here as a production application vulnerability or release blocker; it remains a development-environment boundary that must stay separate from the installed desktop application.
 
 The updater also trusts release metadata too much. In particular, `download_update()` uses the remote release asset name as a filesystem path. A malicious absolute or parent-relative asset name can escape the temporary staging directory and overwrite a file writable by the current user. Update packages are extracted and installed without verifying the SHA-256 manifests produced by the release workflow or an authenticated signature.
 
@@ -28,7 +28,7 @@ Other major product-correctness issues include inaccurate per-application traffi
 
 | ID | Severity | Status | File(s) | Finding |
 |---|---|---|---|---|
-| SV-001 | High, conditional exposure | Confirmed unsafe configuration | `main.py`; `scripts/dev_server.sh` | Starts x11vnc with `-nopw`; no explicit localhost bind. A reachable VNC endpoint permits unauthenticated desktop interaction. |
+| SV-001 | Informational / conditional dev-environment risk | Intentional development configuration; external isolation not independently verified | `scripts/dev_server.sh` | Starts no-password x11vnc for AI Studio rendering. Maintainer confirms access is through an authenticated preview URL. Not a production app vulnerability; retain the dev workflow while keeping it isolated from the installed app. |
 | SV-002 | High | Confirmed path handling defect | `speedview/update/updater.py` | Remote release asset name is joined directly to the staging directory. Absolute paths and `..` components are not rejected. |
 | SV-003 | High | Confirmed missing protection | `speedview/update/updater.py`; `.github/workflows/release.yml` | Release checksums are generated but the updater does not verify the downloaded artifact against an authenticated checksum/signature before extraction and installation. |
 | SV-004 | High | Confirmed missing limits | `speedview/update/updater.py` | ZIP extraction and download have no explicit byte, entry-count, per-file, or compression-ratio quotas. |
@@ -51,22 +51,19 @@ Other major product-correctness issues include inaccurate per-application traffi
 
 ## Detailed remediation plan
 
-### P0 — Close the exposed remote desktop path
+### Development-environment note — Keep AI Studio VNC isolated
 
-**Files:** `main.py`, `scripts/dev_server.sh`, `.env.example`, README deployment instructions.
+**Files:** `scripts/dev_server.sh`, `main.py`, README development instructions.
 
-1. Remove automatic Xvfb/x11vnc/websockify startup from the normal desktop application entry point.
-2. Keep remote desktop support only in an explicitly invoked development launcher, never as a side effect of running the desktop application.
-3. If remote preview is a required development feature:
-   - require an explicit opt-in flag;
-   - require authenticated access at the platform ingress;
-   - bind x11vnc to loopback (for example, x11vnc's localhost-only mode);
-   - bind websockify to loopback unless a separately authenticated reverse proxy is in front;
-   - do not use `-nopw` on a network-reachable listener;
-   - document which ports are exposed and how access is protected.
-4. Remove the assumption that the presence of `PORT` authorizes a remote desktop service.
+The maintainer confirmed that VNC is used only to render and interact with the PyQt application during Google AI Studio development, and that the desktop is reached through an authenticated AI Studio preview URL. This is an intentional development workflow, not a production SpeedView feature. Do not remove the VNC launcher merely because it uses `-nopw` inside this managed preview workflow.
 
-**Acceptance tests:** default `main.py` startup must never launch x11vnc or websockify; a headless startup test with `PORT` set must not open port 5900; development remote mode must fail closed when authentication/bind configuration is absent.
+1. Preserve `scripts/dev_server.sh` for the AI Studio development workflow.
+2. Keep VNC/websockify startup out of the normal installed desktop application's startup path. Verify this directly in `main.py` and the packaged entrypoint.
+3. Keep the VNC listener and websockify endpoint inside the development environment; do not independently publish port 5900 or the websockify port outside the authenticated preview boundary.
+4. If the environment permits it without breaking preview rendering, bind the VNC listener to loopback and expose only the authenticated preview endpoint. Confirm the actual listener/proxy topology before changing bind flags.
+5. Document that `-nopw` is acceptable only under the authenticated, isolated AI Studio preview boundary and must not be reused for a public or production deployment.
+
+**Acceptance tests:** packaged/installed SpeedView does not launch x11vnc or websockify; the AI Studio development preview still renders correctly; no direct unauthenticated public listener is created for VNC.
 
 ### P0 — Harden updater path handling and artifact trust
 
@@ -210,7 +207,7 @@ Also set restrictive permissions on the SQLite database and its WAL/SHM files wh
 
 | Order | Work item | Primary files | Exit condition |
 |---|---|---|---|
-| 1 | Disable unauthenticated VNC startup | `main.py`, `scripts/dev_server.sh` | Default app cannot expose VNC/noVNC |
+| 1 | Verify development-only VNC boundary | `main.py`, `scripts/dev_server.sh` | AI Studio preview still works; installed app never starts VNC; no direct public unauthenticated listener |
 | 2 | Fix update asset path traversal | `speedview/update/updater.py` | Malicious filenames cannot write outside staging |
 | 3 | Add signed artifact verification and quotas | updater + release workflow | Unverified/oversized packages are rejected |
 | 4 | Make updater replacement transactional | updater + installer | Failed update preserves/restores working install |
@@ -238,7 +235,7 @@ A remediation is not complete merely because the application launches. Before a 
 ## Audit limitations
 
 - No live exploit was attempted against a deployed SpeedView instance.
-- The VNC exposure depends on headless startup conditions and network reachability.
+- The maintainer reports that development VNC is accessed through an authenticated Google AI Studio preview URL. The review did not independently inspect AI Studio's ingress/proxy configuration or verify whether the underlying VNC port is reachable by any alternate route.
 - Windows shell/script concerns require a Windows reproduction before being promoted to confirmed command execution vulnerabilities.
 - No Windows/macOS runtime session or real network adapter matrix was available during this source review.
 - Existing tests were inspected as source; this audit does not claim that CI or the complete test suite was executed during the review.
