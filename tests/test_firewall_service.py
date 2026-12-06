@@ -205,7 +205,13 @@ class TestFirewallService(unittest.TestCase):
             orig_discover = provider.discover_installed_apps
 
             def _combined_discover():
-                items = orig_discover()
+                # Ignore unrelated applications installed on the Windows CI host.
+                # This test owns the temporary Start Menu fixture and adds registry
+                # records explicitly below, so host registry contents must not leak in.
+                items = [
+                    item for item in orig_discover()
+                    if item.get("discovery_source") == "start_menu"
+                ]
                 items.extend(
                     [
                         {
