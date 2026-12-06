@@ -3,7 +3,7 @@ import os
 
 
 APP_NAME = "Network Speed Meter"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 
 APP_FEATURES = [
     "Frameless translucent SVG speedometer with Download/Upload scale and gear Settings button",
@@ -17,7 +17,7 @@ APP_FEATURES = [
 ]
 
 CURRENT_CHANGELOG = [
-    "Synced application version and About widget release badge directly with GitHub Releases (v1.0.9)",
+    "Hardened temporary-file handling, installer permissions, and Windows QoS query construction (v1.0.10)",
     "Added Program Files onedir packaging, Inno Setup 6 Windows Installer/Uninstaller (SpeedView-Installer-x64.exe) & PyQt5 Setup Wizard",
     "Bundled application icon across all dialogs, Windows installer, and Desktop/Start Menu shortcuts",
     "Added 3-day GitHub Releases background auto-updater with temp .zip staging and Python subprocess swap-and-restart",
@@ -26,6 +26,22 @@ CURRENT_CHANGELOG = [
 ]
 
 RELEASE_HISTORY = [
+    {
+        "version": "1.0.10",
+        "date": "2026-12-06",
+        "title": "Security Hardening & Cross-Platform Reliability",
+        "features": [
+            "Safer platform-native temporary paths for Linux display runtime files",
+            "Owner-only permissions for generated shortcuts and temporary uninstall helpers",
+            "Fixed constant WQL query for Windows QoS policy discovery",
+        ],
+        "changes": [
+            "Replaced hard-coded /tmp paths with the platform temporary directory",
+            "Restricted generated executable helper permissions to the owner",
+            "Removed dynamic interpolation from the trusted QoS WQL query",
+            "Updated cryptography dependency to a patched release range",
+        ],
+    },
     {
         "version": "1.0.9",
         "date": "2026-11-28",

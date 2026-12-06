@@ -149,7 +149,7 @@ class TestUIAndPackaging(unittest.TestCase):
     def test_about_and_update_dialogs_changelogs(self):
         settings = Settings(auto_load=False)
         about = AboutDialog(settings=settings)
-        self.assertEqual(APP_VERSION, "1.0.9")
+        self.assertEqual(APP_VERSION, "1.0.10")
         self.assertIn(APP_VERSION, about.version_label.text())
         for feat in APP_FEATURES:
             self.assertIn(feat, about.features_view.toPlainText())
