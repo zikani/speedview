@@ -23,7 +23,6 @@ from speedview.update.updater import (
     UnsafeAssetPathError,
     UntrustedOriginError,
     UpdateChecker,
-    UpdateError,
     _validate_asset_filename,
     _verify_ed25519_signature,
     parse_sha256_manifest,

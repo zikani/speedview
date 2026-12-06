@@ -1,8 +1,6 @@
 import unittest
 from PyQt5.QtWidgets import QApplication
 from speedview.ui.floating_window import FloatingWindow
-from speedview.controllers.speed_controller import SpeedController
-from speedview.controllers.network_controller import NetworkController
 from speedview.models.settings import Settings
 import sys
 

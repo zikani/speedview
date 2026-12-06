@@ -13,9 +13,6 @@ import sys
 from speedview.config.config import (
     APP_VERSION,
     CONFIG_DIR as APPDATA_DIR,
-    CONFIG_FILE,
-    DEFAULT_UPDATE_URL as UPDATE_URL,
-    UPDATE_CHECK_INTERVAL_SECONDS as UPDATE_CHECK_INTERVAL,
 )
 
 IS_WINDOWS = platform.system() == "Windows"

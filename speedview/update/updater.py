@@ -1,5 +1,4 @@
 import base64
-import fnmatch
 import hashlib
 import json
 import logging

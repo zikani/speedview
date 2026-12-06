@@ -4,9 +4,8 @@ import os
 import platform
 from typing import Any, Callable, Dict, List, Optional
 
-from speedview.models.firewall_app import canonical_identity_key, canonicalize_executable_path
+from speedview.models.firewall_app import canonical_identity_key
 from speedview.platform.windows.com_runtime import (
-    AccessDeniedError,
     ServiceUnavailableError,
     WindowsProviderError,
     check_windows_service_running,

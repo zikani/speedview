@@ -21,7 +21,7 @@ from speedview.platform.windows.com_runtime import (
 from speedview.platform.windows.elevated_helper import execute_elevated_request
 from speedview.platform.windows.qos_provider import NET_QOS_CLASS, WindowsQosProvider
 from speedview.services.bandwidth_limit_service import BandwidthLimitService
-from speedview.services.win_ops import InvalidExecutableError, ServiceUnavailableError
+from speedview.services.win_ops import InvalidExecutableError
 
 
 class _FakeCimPolicyInstance:

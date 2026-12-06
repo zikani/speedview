@@ -3,7 +3,6 @@ import plistlib
 import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from PyQt5.QtWidgets import QApplication
