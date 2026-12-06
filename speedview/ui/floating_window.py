@@ -24,6 +24,8 @@ class FloatingWindow(QWidget):
 
         self.dragging = False
         self.drag_start_position = None
+        self._last_render_state = None
+        self._svg_initialized = False
 
         if hasattr(self.speed_controller, 'speed_updated'):
             self.speed_controller.speed_updated.connect(self.on_speed_updated)
@@ -32,7 +34,7 @@ class FloatingWindow(QWidget):
 
         self.update_timer = QTimer(self)
         self.update_timer.timeout.connect(self.update_display)
-        self.update_timer.start(1000)
+        self.update_timer.start(5000)
 
         self.update_display()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
@@ -91,12 +93,21 @@ class FloatingWindow(QWidget):
         display_speed = upload_speed if getattr(self.settings, 'show_upload_speed', False) else download_speed
 
         signal_strength = getattr(self.network_controller, 'signal_strength', 0)
+        speed_unit = getattr(self.settings, 'speed_unit', 'Mbps')
+        if not self.isVisible() and self._svg_initialized:
+            return
+
+        render_state = (round(float(display_speed), 1), signal_strength, speed_unit)
+        if render_state == self._last_render_state and self._svg_initialized:
+            return
+        self._last_render_state = render_state
+        self._svg_initialized = True
 
         svg_content = update_floating_svg(
             FLOATING_SVG_TEMPLATE,
             speed=display_speed,
             signal_strength=signal_strength,
-            speed_unit=getattr(self.settings, 'speed_unit', 'Mbps'),
+            speed_unit=speed_unit,
         )
         self.svg_widget.load(QByteArray(svg_content.encode('utf-8')))
 

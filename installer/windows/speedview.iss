@@ -23,7 +23,9 @@ OutputBaseFilename=SpeedView-Installer-x64
 SetupIconFile=..\..\speedview\ui\resources\speedview.ico
 UninstallDisplayIcon={app}\speedview.ico
 UninstallDisplayName=SpeedView - Network Speed Meter
-Compression=lzma2
+Compression=lzma2/ultra64
+LZMADictionarySize=65536
+LZMAUseSeparateProcess=yes
 SolidCompression=yes
 WizardStyle=modern
 #if VER >= EncodeVer(6,3,0)
@@ -46,7 +48,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Start SpeedView automatically on Windows startup"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\..\dist\SpeedView\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\dist\SpeedView\*"; DestDir: "{app}"; Excludes: "*.pdb,*.pyc,__pycache__,*.icns"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\speedview\ui\resources\speedview.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

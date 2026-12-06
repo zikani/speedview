@@ -30,30 +30,41 @@ class DataUsageTracker:
             db_path = os.path.join(base_dir, "data_usage.db")
         self.db_path = db_path
         self._lock = threading.Lock()
+        self._conn = None
         self._init_db()
 
-    def _connect(self):
-        return sqlite3.connect(self.db_path, check_same_thread=False)
+    def _get_conn(self):
+        if self._conn is None:
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+        return self._conn
+
+    def close(self):
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
 
     def _init_db(self):
         with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS app_usage (
-                        date TEXT NOT NULL,
-                        month TEXT NOT NULL,
-                        app_name TEXT NOT NULL,
-                        bytes_recv INTEGER NOT NULL DEFAULT 0,
-                        bytes_sent INTEGER NOT NULL DEFAULT 0,
-                        PRIMARY KEY (date, app_name)
-                    )
-                    """
+            conn = self._get_conn()
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_usage (
+                    date TEXT NOT NULL,
+                    month TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    bytes_recv INTEGER NOT NULL DEFAULT 0,
+                    bytes_sent INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (date, app_name)
                 )
-                conn.commit()
-            finally:
-                conn.close()
+                """
+            )
+            conn.commit()
 
     def _get_active_network_apps(self):
         """Return {app_name: weight} for processes currently holding active inet sockets."""
@@ -127,21 +138,18 @@ class DataUsageTracker:
             return
 
         with self._lock:
-            conn = self._connect()
-            try:
-                conn.executemany(
-                    """
-                    INSERT INTO app_usage (date, month, app_name, bytes_recv, bytes_sent)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(date, app_name) DO UPDATE SET
-                        bytes_recv = bytes_recv + excluded.bytes_recv,
-                        bytes_sent = bytes_sent + excluded.bytes_sent
-                    """,
-                    allocations,
-                )
-                conn.commit()
-            finally:
-                conn.close()
+            conn = self._get_conn()
+            conn.executemany(
+                """
+                INSERT INTO app_usage (date, month, app_name, bytes_recv, bytes_sent)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(date, app_name) DO UPDATE SET
+                    bytes_recv = bytes_recv + excluded.bytes_recv,
+                    bytes_sent = bytes_sent + excluded.bytes_sent
+                """,
+                allocations,
+            )
+            conn.commit()
 
     def get_daily_usage(self, date_str=None):
         """Return (total_bytes, rows) for a given day (defaults to today)."""
@@ -149,29 +157,26 @@ class DataUsageTracker:
             date_str = datetime.datetime.now().strftime("%Y-%m-%d")
 
         with self._lock:
-            conn = self._connect()
-            try:
-                cur = conn.execute(
-                    """
-                    SELECT app_name, bytes_recv, bytes_sent, (bytes_recv + bytes_sent) AS total_bytes, date
-                    FROM app_usage
-                    WHERE date = ?
-                    ORDER BY total_bytes DESC
-                    """,
-                    (date_str,),
-                )
-                rows = [
-                    {
-                        "app": row[0],
-                        "bytes_recv": row[1],
-                        "bytes_sent": row[2],
-                        "bytes": row[3],
-                        "date": row[4],
-                    }
-                    for row in cur.fetchall()
-                ]
-            finally:
-                conn.close()
+            conn = self._get_conn()
+            cur = conn.execute(
+                """
+                SELECT app_name, bytes_recv, bytes_sent, (bytes_recv + bytes_sent) AS total_bytes, date
+                FROM app_usage
+                WHERE date = ?
+                ORDER BY total_bytes DESC
+                """,
+                (date_str,),
+            )
+            rows = [
+                {
+                    "app": row[0],
+                    "bytes_recv": row[1],
+                    "bytes_sent": row[2],
+                    "bytes": row[3],
+                    "date": row[4],
+                }
+                for row in cur.fetchall()
+            ]
 
         total_bytes = sum(r["bytes"] for r in rows)
         return total_bytes, rows
@@ -182,34 +187,31 @@ class DataUsageTracker:
             month_str = datetime.datetime.now().strftime("%Y-%m")
 
         with self._lock:
-            conn = self._connect()
-            try:
-                cur = conn.execute(
-                    """
-                    SELECT app_name,
-                           SUM(bytes_recv) AS recv_sum,
-                           SUM(bytes_sent) AS sent_sum,
-                           SUM(bytes_recv + bytes_sent) AS total_bytes,
-                           MAX(date) AS latest_date
-                    FROM app_usage
-                    WHERE month = ?
-                    GROUP BY app_name
-                    ORDER BY total_bytes DESC
-                    """,
-                    (month_str,),
-                )
-                rows = [
-                    {
-                        "app": row[0],
-                        "bytes_recv": row[1],
-                        "bytes_sent": row[2],
-                        "bytes": row[3],
-                        "date": row[4],
-                    }
-                    for row in cur.fetchall()
-                ]
-            finally:
-                conn.close()
+            conn = self._get_conn()
+            cur = conn.execute(
+                """
+                SELECT app_name,
+                       SUM(bytes_recv) AS recv_sum,
+                       SUM(bytes_sent) AS sent_sum,
+                       SUM(bytes_recv + bytes_sent) AS total_bytes,
+                       MAX(date) AS latest_date
+                FROM app_usage
+                WHERE month = ?
+                GROUP BY app_name
+                ORDER BY total_bytes DESC
+                """,
+                (month_str,),
+            )
+            rows = [
+                {
+                    "app": row[0],
+                    "bytes_recv": row[1],
+                    "bytes_sent": row[2],
+                    "bytes": row[3],
+                    "date": row[4],
+                }
+                for row in cur.fetchall()
+            ]
 
         total_bytes = sum(r["bytes"] for r in rows)
         return total_bytes, rows
@@ -217,9 +219,9 @@ class DataUsageTracker:
     def clear_usage(self):
         """Clear stored usage history."""
         with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("DELETE FROM app_usage")
-                conn.commit()
-            finally:
-                conn.close()
+            conn = self._get_conn()
+            conn.execute("DELETE FROM app_usage")
+            conn.commit()
+
+    def __del__(self):
+        self.close()

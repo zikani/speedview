@@ -59,6 +59,8 @@ class MainWindow(QWidget):
         self._suppress_child_float = False
         self._checking_updates = False
         self._pending_updater = None
+        self._svg_initialized = False
+        self._last_svg_state = None
 
         app = QApplication.instance()
         if app is not None:
@@ -205,35 +207,47 @@ class MainWindow(QWidget):
         return conn_type, band
 
     def _render_svg(self, download_speed, upload_speed):
-        """Render complete SVG frame directly into memory."""
+        """Render complete SVG frame directly into memory when visible and state changed."""
         show_upload = bool(self.settings.show_upload_speed)
         display_speed = upload_speed if show_upload else download_speed
         max_scale = self.settings.max_upload if show_upload else self.settings.max_speed
 
-        svg_content = update_svg_speed(
-            self.current_svg_template,
-            speed=display_speed,
-            max_speed=max_scale,
-            show_upload=show_upload,
-            speed_unit=self.settings.speed_unit,
-        )
+        if self.isVisible() or not self._svg_initialized:
+            status = getattr(self.network_controller, 'connection_status', 'Unknown')
+            type_line, meta = self._get_real_connection_info()
+            strength = getattr(self.network_controller, 'signal_strength', 0)
+            latency_ms = getattr(self.network_controller, 'latency_ms', None)
 
-        status = getattr(self.network_controller, 'connection_status', 'Unknown')
-        type_line, meta = self._get_real_connection_info()
-        svg_content = update_svg_connection_status(
-            svg_content,
-            status=status,
-            connection_type=type_line,
-            meta_text=meta,
-        )
-
-        strength = getattr(self.network_controller, 'signal_strength', 0)
-        svg_content = update_svg_signal_strength(svg_content, strength)
-
-        latency_ms = getattr(self.network_controller, 'latency_ms', None)
-        svg_content = update_svg_ping(svg_content, latency_ms)
-
-        self.svg_widget.load(QByteArray(svg_content.encode('utf-8')))
+            render_state = (
+                round(float(display_speed or 0.0), 2),
+                max_scale,
+                show_upload,
+                self.settings.speed_unit,
+                status,
+                type_line,
+                meta,
+                strength,
+                latency_ms,
+            )
+            if render_state != self._last_svg_state or not self._svg_initialized:
+                self._last_svg_state = render_state
+                svg_content = update_svg_speed(
+                    self.current_svg_template,
+                    speed=display_speed,
+                    max_speed=max_scale,
+                    show_upload=show_upload,
+                    speed_unit=self.settings.speed_unit,
+                )
+                svg_content = update_svg_connection_status(
+                    svg_content,
+                    status=status,
+                    connection_type=type_line,
+                    meta_text=meta,
+                )
+                svg_content = update_svg_signal_strength(svg_content, strength)
+                svg_content = update_svg_ping(svg_content, latency_ms)
+                self.svg_widget.load(QByteArray(svg_content.encode('utf-8')))
+                self._svg_initialized = True
 
         if self.tray is not None:
             if hasattr(self.tray, 'update_tray_icon'):
@@ -252,6 +266,11 @@ class MainWindow(QWidget):
                     "High Network Speed Alert",
                     f"Speed reached {display_speed:.2f} Mbps (threshold: {self.settings.notification_threshold} Mbps)",
                 )
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._last_svg_state = None
+        self.update_display()
 
     def update_display(self):
         """Update all display elements using live controller and settings state"""

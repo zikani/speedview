@@ -32,7 +32,6 @@ class SpeedController(QObject):
     def update_speed(self):
         """Update network speed measurements"""
         try:
-            stats = psutil.net_io_counters(pernic=True)
             selected = getattr(self.settings, "selected_interface", None)
 
             # Reset baseline counters if interface selection changed
@@ -41,8 +40,9 @@ class SpeedController(QObject):
                 self.prev_bytes_recv = 0
                 self.prev_bytes_sent = 0
 
-            if selected and selected in stats:
-                net_io = stats[selected]
+            if selected:
+                stats = psutil.net_io_counters(pernic=True)
+                net_io = stats.get(selected) or psutil.net_io_counters()
             else:
                 net_io = psutil.net_io_counters()
 
@@ -59,7 +59,7 @@ class SpeedController(QObject):
                 delta_sent = max(0, bytes_sent - self.prev_bytes_sent)
                 download_speed = (delta_recv * 8) / (1024 * 1024 * interval)
                 upload_speed = (delta_sent * 8) / (1024 * 1024 * interval)
-                logging.info(
+                logging.debug(
                     f"Periodic speed update ({selected or 'all'}): download={download_speed:.2f} Mbps, upload={upload_speed:.2f} Mbps"
                 )
                 self.last_download_speed = download_speed
