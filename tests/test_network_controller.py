@@ -311,7 +311,7 @@ class TestNetworkController(unittest.TestCase):
         from io import StringIO
 
         nc = NetworkController()
-        wireless = "Inter-| sta-| Quality | Discarded packets\nwlan0:  Quality=35/70  Signal level=-60 dBm\n"
+        wireless = "Inter-| sta-| Quality | Discarded packets\nwlan0:  0000 35.  -60. 0 0 0 0 0 0 0\n"
         with patch("builtins.open", return_value=StringIO(wireless)), \
              patch("speedview.controllers.network_controller.os.path.exists", return_value=False), \
              patch("speedview.controllers.network_controller.shutil.which", return_value=None):
