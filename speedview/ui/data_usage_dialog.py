@@ -1,7 +1,7 @@
 import sys
 from typing import Dict, List, Optional
 
-from PyQt5.QtCore import QByteArray, QPoint, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QByteArray, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtSvg import QSvgWidget
 from PyQt5.QtWidgets import (
