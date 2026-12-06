@@ -68,6 +68,24 @@ def _start_virtual_display_server(port: int) -> bool:
         return False
 
     _cleanup_stale_x_lock('99')
+    novnc_index = '/usr/share/novnc/index.html'
+    try:
+        needs_redirect = True
+        if os.path.isfile(novnc_index):
+            with open(novnc_index, 'r', encoding='utf-8', errors='ignore') as f:
+                if 'vnc_lite.html?scale=true' in f.read():
+                    needs_redirect = False
+        if needs_redirect:
+            with open(novnc_index, 'w', encoding='utf-8') as f:
+                f.write(
+                    '<!doctype html><html><head><meta charset="utf-8" />'
+                    '<meta http-equiv="refresh" content="0; url=vnc_lite.html?scale=true" />'
+                    '<title>SpeedView Desktop</title></head><body>'
+                    '<script>window.location.replace("vnc_lite.html?scale=true");</script>'
+                    '</body></html>'
+                )
+    except OSError:
+        pass
     display_env = os.environ.copy()
     display_env['DISPLAY'] = ':99'
 
