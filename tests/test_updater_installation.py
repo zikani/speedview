@@ -4,7 +4,6 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from unittest.mock import patch
 
 from speedview.update.updater import UpdateChecker
 
