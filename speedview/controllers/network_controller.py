@@ -427,7 +427,7 @@ class NetworkController(QObject):
             if iface and block_iface.lower() != iface.lower():
                 continue
             state_m = re.search(r"^\s*State\s*:\s*(.+)$", block, re.MULTILINE)
-            if state_m and "connected" not in state_m.group(1).lower():
+            if state_m and state_m.group(1).strip().lower() != "connected":
                 return True, None, None, 0
 
             ssid_m = re.search(r"^\s*SSID\s*:\s*(.+)$", block, re.MULTILINE)

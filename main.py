@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import traceback
+import tempfile
 
 _DISPLAY_PROCS = []
 
@@ -41,8 +42,9 @@ def _cleanup_display_procs():
 
 
 def _cleanup_stale_x_lock(display_num: str = '99'):
-    lock_file = f'/tmp/.X{display_num}-lock'
-    sock_file = f'/tmp/.X11-unix/X{display_num}'
+    temp_dir = tempfile.gettempdir()
+    lock_file = os.path.join(temp_dir, f'.X{display_num}-lock')
+    sock_file = os.path.join(temp_dir, '.X11-unix', f'X{display_num}')
     if os.path.exists(lock_file):
         alive = False
         try:
@@ -102,7 +104,7 @@ def _start_virtual_display_server(port: int) -> bool:
     display_env['DISPLAY'] = ':99'
 
     try:
-        with open('/tmp/xvfb.log', 'ab') as xvfb_log:
+        with open(os.path.join(tempfile.gettempdir(), 'xvfb.log'), 'ab') as xvfb_log:
             xvfb = subprocess.Popen(
                 ['Xvfb', ':99', '-screen', '0', '900x700x24'],
                 stdout=xvfb_log,
@@ -114,14 +116,14 @@ def _start_virtual_display_server(port: int) -> bool:
         while time.monotonic() < deadline:
             if xvfb.poll() is not None:
                 raise RuntimeError('Xvfb exited early')
-            if os.path.exists('/tmp/.X11-unix/X99'):
+            if os.path.exists(os.path.join(tempfile.gettempdir(), '.X11-unix', 'X99')):
                 break
             time.sleep(0.02)
         else:
             raise TimeoutError('Timed out waiting for Xvfb socket')
 
         if shutil.which('openbox'):
-            with open('/tmp/openbox.log', 'ab') as ob_log:
+            with open(os.path.join(tempfile.gettempdir(), 'openbox.log'), 'ab') as ob_log:
                 openbox = subprocess.Popen(
                     ['openbox'],
                     env=display_env,
@@ -131,7 +133,7 @@ def _start_virtual_display_server(port: int) -> bool:
             _DISPLAY_PROCS.append(openbox)
 
         vnc_port = 5900
-        with open('/tmp/x11vnc.log', 'ab') as vnc_log:
+        with open(os.path.join(tempfile.gettempdir(), 'x11vnc.log'), 'ab') as vnc_log:
             x11vnc = subprocess.Popen(
                 [
                     'x11vnc',
@@ -159,7 +161,7 @@ def _start_virtual_display_server(port: int) -> bool:
         else:
             raise TimeoutError('Timed out waiting for x11vnc')
 
-        with open('/tmp/websockify.log', 'ab') as ws_log:
+        with open(os.path.join(tempfile.gettempdir(), 'websockify.log'), 'ab') as ws_log:
             websockify = subprocess.Popen(
                 ['websockify', '--web=/usr/share/novnc', str(port), f'127.0.0.1:{vnc_port}'],
                 stdout=ws_log,
@@ -201,7 +203,7 @@ def _configure_headless_qt():
         and not os.environ.get('QT_QPA_PLATFORM')
     ):
         if not os.environ.get('XDG_RUNTIME_DIR'):
-            runtime_dir = f'/tmp/runtime-{os.getuid()}'
+            runtime_dir = os.path.join(tempfile.gettempdir(), f'runtime-{os.getuid()}')
             os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
             os.environ['XDG_RUNTIME_DIR'] = runtime_dir
         if _is_dev_preview_enabled() and _start_virtual_display_server(int(os.environ['PORT'].strip())):
