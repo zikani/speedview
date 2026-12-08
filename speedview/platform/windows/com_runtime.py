@@ -83,6 +83,15 @@ def check_windows_service_running(service_name: str) -> Optional[bool]:
         ]
 
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    handle_type = ctypes.c_void_p
+    advapi32.OpenSCManagerW.restype = handle_type
+    advapi32.OpenSCManagerW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
+    advapi32.OpenServiceW.restype = handle_type
+    advapi32.OpenServiceW.argtypes = [handle_type, ctypes.c_wchar_p, ctypes.c_ulong]
+    advapi32.QueryServiceStatus.restype = ctypes.c_long
+    advapi32.QueryServiceStatus.argtypes = [handle_type, ctypes.c_void_p]
+    advapi32.CloseServiceHandle.restype = ctypes.c_long
+    advapi32.CloseServiceHandle.argtypes = [handle_type]
     scm = advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
     if not scm:
         return None
