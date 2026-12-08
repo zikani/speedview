@@ -227,6 +227,11 @@ if __name__ == '__main__':
 
         sys.exit(run_elevated_request_file(sys.argv[2]))
 
+    if len(sys.argv) >= 2 and sys.argv[1] == '--windivert-engine':
+        from speedview.platform.windows.windivert_engine import run_engine
+
+        sys.exit(run_engine())
+
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
         logging.info('Starting SpeedView application')

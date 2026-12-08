@@ -202,7 +202,7 @@ class DataUsageDialog(QWidget):
     ):
         super().__init__(parent)
         self.tracker = tracker or DataUsageTracker()
-        self.bandwidth_service = bandwidth_service or BandwidthLimitService()
+        self.bandwidth_service = bandwidth_service or BandwidthLimitService(enable_windivert=True)
         self.firewall_service = firewall_service or FirewallService()
         self.mode = "daily"
         self.dragging = False
@@ -290,6 +290,7 @@ class DataUsageDialog(QWidget):
         self.disclaimer_label.setWordWrap(True)
         self.disclaimer_label.setStyleSheet("color: #8FA3C9; font-size: 10px; background: transparent;")
         c_layout.addWidget(self.disclaimer_label)
+        self._update_capability_labels()
 
         # App selection row
         app_row = QHBoxLayout()
@@ -384,11 +385,30 @@ class DataUsageDialog(QWidget):
         self._sync_worker = worker
         worker.start()
 
+    def _direction_label(self) -> str:
+        label = getattr(self._capability, "direction_label", None)
+        return label or BANDWIDTH_DIRECTION_LABEL
+
+    def _update_capability_labels(self):
+        label = self._direction_label()
+        self.direction_badge.setText(f"{label} Only" if label == BANDWIDTH_DIRECTION_LABEL else label)
+        if getattr(self._capability, "inbound_supported", False):
+            self.disclaimer_label.setText(
+                "Estimated usage above is separate from OS throttling. Limits are enforced by the "
+                "elevated WinDivert shaping engine in both directions."
+            )
+        else:
+            self.disclaimer_label.setText(
+                "Estimated usage above is separate from OS throttling. Download / inbound limiting "
+                "is unsupported without a kernel driver."
+            )
+
     def _on_sync_completed(self, capability, policies, discovered, error_msg: str):
         if self._closing:
             return
         if capability is not None:
             self._capability = capability
+        self._update_capability_labels()
         self._policies_by_key = {canonical_identity_key(p.executable_path): p for p in (policies or [])}
         self._discovered_apps = list(discovered or [])
         self._rebuild_selectable_apps()
@@ -527,7 +547,10 @@ class DataUsageDialog(QWidget):
         entry = self._current_entry()
         has_exe = bool(entry and entry.get("executable_path"))
         has_policy = bool(entry and entry["key"] in self._policies_by_key)
-        can_enforce = bool(self._capability.supported and self._capability.outbound_supported)
+        can_enforce = bool(
+            self._capability.supported
+            and (self._capability.outbound_supported or self._capability.inbound_supported)
+        )
 
         self.apply_limit_btn.setEnabled((not self._busy) and has_exe and can_enforce)
         self.remove_limit_btn.setEnabled((not self._busy) and has_exe and has_policy)
@@ -565,7 +588,7 @@ class DataUsageDialog(QWidget):
             self.policy_status_badge.setText(state.value)
             self.policy_status_badge.setStyleSheet(_policy_badge_style(state))
             rate_txt = format_bandwidth_limit(pol.limit_kbps, pol.limit_value, pol.limit_unit)
-            self.effective_limit_label.setText(f"{BANDWIDTH_DIRECTION_LABEL}: {rate_txt}")
+            self.effective_limit_label.setText(f"{self._direction_label()}: {rate_txt}")
         else:
             state = BandwidthPolicyState.UNSUPPORTED if not self._capability.supported else BandwidthPolicyState.NONE
             self.policy_status_badge.setText(state.value)
@@ -589,7 +612,9 @@ class DataUsageDialog(QWidget):
         if not entry or not entry.get("executable_path"):
             self._set_busy(False, "Cannot apply limit: selected application has no resolved executable path.", is_error=True)
             return
-        if not self._capability.supported or not self._capability.outbound_supported:
+        if not self._capability.supported or not (
+            self._capability.outbound_supported or self._capability.inbound_supported
+        ):
             self._set_busy(False, self._capability.reason, is_error=True)
             return
 
@@ -608,12 +633,17 @@ class DataUsageDialog(QWidget):
             return
 
         formatted = format_bandwidth_limit(limit_kbps, norm_val, norm_unit)
+        direction_note = (
+            "This throttles BOTH download and upload traffic via the WinDivert engine."
+            if getattr(self._capability, "inbound_supported", False)
+            else "Download / inbound speed is NOT throttled."
+        )
         reply = QMessageBox.question(
             self,
             "Confirm Bandwidth Limit",
-            f"Apply a {BANDWIDTH_DIRECTION_LABEL} limit of {formatted} to:\n"
+            f"Apply a {self._direction_label()} limit of {formatted} to:\n"
             f"{entry['display_name']}\n({entry['executable_path']})\n\n"
-            "Download / inbound speed is NOT throttled. Administrator approval may be requested.",
+            f"{direction_note} Administrator approval may be requested.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -621,7 +651,7 @@ class DataUsageDialog(QWidget):
             self._set_busy(False, "Bandwidth limit change cancelled.", is_error=False)
             return
 
-        self._set_busy(True, f"Applying {formatted} {BANDWIDTH_DIRECTION_LABEL} policy to {entry['display_name']}...")
+        self._set_busy(True, f"Applying {formatted} {self._direction_label()} policy to {entry['display_name']}...")
         worker = _BandwidthActionWorker(
             bw_service=self.bandwidth_service,
             action="apply",
@@ -670,7 +700,7 @@ class DataUsageDialog(QWidget):
             rate_txt = format_bandwidth_limit(policy.limit_kbps, policy.limit_value, policy.limit_unit)
             self._set_busy(
                 False,
-                f"Active {BANDWIDTH_DIRECTION_LABEL} limit verified for {policy.display_name}: {rate_txt}.",
+                f"Active {self._direction_label()} limit verified for {policy.display_name}: {rate_txt}.",
                 is_error=False,
             )
         elif action == "remove":

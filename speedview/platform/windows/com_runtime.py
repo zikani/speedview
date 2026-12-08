@@ -317,3 +317,45 @@ def run_elevated_provider_op(
                     os.remove(tmp)
                 except OSError:
                     pass
+
+
+def launch_elevated_detached(argv: List[str]) -> None:
+    """
+    Launch a detached elevated process via ShellExecuteEx("runas") without waiting.
+    Used for long-running helpers (e.g. the WinDivert shaping engine) whose
+    lifecycle is tracked through files rather than the UAC request/response flow.
+    """
+    if not is_windows():
+        raise ServiceUnavailableError("Elevated Windows operations are only supported on Windows.")
+    if not argv:
+        raise ValueError("argv must not be empty.")
+
+    exe_path = argv[0]
+    params = _quote_windows_args(argv[1:])
+
+    SEE_MASK_NOCLOSEPROCESS = 0x00000040
+    SW_HIDE = 0
+    ERROR_CANCELLED = 1223
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    sei = _SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS
+    sei.hwnd = None
+    sei.lpVerb = "runas"
+    sei.lpFile = exe_path
+    sei.lpParameters = params
+    sei.lpDirectory = None
+    sei.nShow = SW_HIDE
+
+    if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+        err_code = ctypes.get_last_error()
+        if err_code == ERROR_CANCELLED:
+            raise ElevationCancelledError("Administrator permission request was cancelled (UAC).", hresult=err_code)
+        raise WindowsProviderError(f"Unable to request administrator privileges (WinError {err_code}).", hresult=err_code)
+
+    h_proc = sei.hProcess
+    if h_proc:
+        kernel32.CloseHandle(h_proc)

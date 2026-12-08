@@ -161,6 +161,9 @@ class BandwidthPolicy:
         except ValueError:
             state = BandwidthPolicyState.CONFIGURED
 
+        raw_direction = str(raw.get("direction") or BANDWIDTH_DIRECTION_OUTBOUND)
+        if raw_direction not in (BANDWIDTH_DIRECTION_OUTBOUND, "both"):
+            raw_direction = BANDWIDTH_DIRECTION_OUTBOUND
         policy_id = str(raw.get("policy_id") or build_qos_policy_name(canon))
         return cls(
             policy_id=policy_id,
@@ -170,7 +173,7 @@ class BandwidthPolicy:
             limit_unit=unit,
             limit_kbps=limit_kbps,
             bits_per_second=bps,
-            direction=BANDWIDTH_DIRECTION_OUTBOUND,
+            direction=raw_direction,
             enabled=bool(raw.get("enabled", True)),
             state=state,
             last_error=raw.get("last_error"),

@@ -16,6 +16,10 @@ if sys.platform == "win32":
         "pywintypes",
         "winshell",
     ]
+    try:
+        hiddenimports += collect_submodules("pydivert")
+    except Exception:
+        pass
 
 excludes = [
     "PIL",
@@ -82,6 +86,14 @@ if sys.platform == "win32" and os.path.exists("speedview/ui/resources/speedview.
     datas.append(("speedview/ui/resources/speedview.ico", "speedview/ui/resources"))
 elif sys.platform == "darwin" and os.path.exists("speedview/ui/resources/speedview.icns"):
     datas.append(("speedview/ui/resources/speedview.icns", "speedview/ui/resources"))
+
+if sys.platform == "win32":
+    try:
+        from PyInstaller.utils.hooks import collect_data_files
+
+        datas += collect_data_files("pydivert")
+    except Exception:
+        pass
 
 if sys.platform == "win32" and os.path.exists("speedview/ui/resources/speedview.ico"):
     app_icon = "speedview/ui/resources/speedview.ico"

@@ -176,6 +176,8 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, "network_speed_meter.conf")
 RELEASES_CACHE_FILE = os.path.join(CONFIG_DIR, "releases_cache.json")
 DATA_USAGE_DB_FILE = os.path.join(CONFIG_DIR, "data_usage.db")
 BANDWIDTH_POLICIES_FILE = os.path.join(CONFIG_DIR, "bandwidth_policies.json")
+WINDIVERT_ENGINE_STATUS_FILE = os.path.join(CONFIG_DIR, "windivert_engine.json")
+WINDIVERT_ENGINE_STOP_FILE = os.path.join(CONFIG_DIR, "windivert_engine.stop")
 UPDATE_DIAGNOSTIC_LOG = os.path.join(CONFIG_DIR, "updater.log")
 TEMP_SVG_FILE = "temp_speedometer.svg"
 
