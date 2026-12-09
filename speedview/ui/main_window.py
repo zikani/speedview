@@ -1,4 +1,5 @@
 import sys
+import math
 import time
 import threading
 import logging
@@ -45,6 +46,11 @@ from .update_dialog import UpdateDialog
 class MainWindow(QWidget):
     background_update_ready = pyqtSignal(str, str)
 
+    _THRESHOLD_STREAK_REQUIRED = 3
+    _THRESHOLD_RESET_STREAK_REQUIRED = 2
+    _THRESHOLD_HYSTERESIS_RATIO = 0.80
+    _THRESHOLD_COOLDOWN_SECONDS = 300.0
+
     def __init__(self, settings=None, speed_controller=None, network_controller=None, data_usage_tracker=None):
         super().__init__()
         self.settings = settings or Settings()
@@ -62,7 +68,11 @@ class MainWindow(QWidget):
         self.is_dragging = False
         self.drag_position = QPoint()
         self.last_speeds = (0.0, 0.0)
-        self._last_threshold_alert = 0.0
+        self._last_threshold_alert = float("-inf")
+        self._threshold_alert_active = False
+        self._above_threshold_count = 0
+        self._below_hysteresis_count = 0
+        self._last_threshold_setting = None
         self._force_quit = False
         self._suppress_child_float = False
         self._checking_updates = False
@@ -292,17 +302,65 @@ class MainWindow(QWidget):
             elif hasattr(self.tray, 'update_icon'):
                 self.tray.update_icon(display_speed)
 
+    def _reset_threshold_alert_state(self):
+        self._threshold_alert_active = False
+        self._above_threshold_count = 0
+        self._below_hysteresis_count = 0
+
+    def _evaluate_speed_threshold_alert(self, display_speed):
+        if not getattr(self.settings, 'enable_notifications', False):
+            self._reset_threshold_alert_state()
+            self._last_threshold_setting = None
+            return
+
+        if getattr(self.speed_controller, 'test_in_progress', False) or self._test_dialog is not None:
+            self._above_threshold_count = 0
+            return
+
+        if self.tray is None or not hasattr(self.tray, 'show_message'):
+            return
+
+        try:
+            speed_val = float(display_speed)
+            threshold = float(getattr(self.settings, 'notification_threshold', 50))
+        except (TypeError, ValueError):
+            return
+
+        if not math.isfinite(speed_val) or not math.isfinite(threshold) or threshold <= 0 or speed_val < 0:
+            return
+
+        if self._last_threshold_setting != threshold:
+            self._last_threshold_setting = threshold
+            self._reset_threshold_alert_state()
+
+        hysteresis_floor = threshold * self._THRESHOLD_HYSTERESIS_RATIO
+        now = time.monotonic()
+
+        if speed_val >= threshold:
+            self._below_hysteresis_count = 0
+            self._above_threshold_count += 1
             if (
-                getattr(self.settings, 'enable_notifications', False)
-                and display_speed >= getattr(self.settings, 'notification_threshold', 50)
-                and (time.time() - self._last_threshold_alert) >= 60.0
-                and hasattr(self.tray, 'show_message')
+                not self._threshold_alert_active
+                and self._above_threshold_count >= self._THRESHOLD_STREAK_REQUIRED
+                and (now - self._last_threshold_alert) >= self._THRESHOLD_COOLDOWN_SECONDS
             ):
-                self._last_threshold_alert = time.time()
+                self._threshold_alert_active = True
+                self._last_threshold_alert = now
+                thresh_label = int(threshold) if threshold.is_integer() else threshold
                 self.tray.show_message(
                     "High Network Speed Alert",
-                    f"Speed reached {display_speed:.2f} Mbps (threshold: {self.settings.notification_threshold} Mbps)",
+                    f"Sustained speed reached {speed_val:.2f} Mbps (threshold: {thresh_label} Mbps)",
                 )
+        else:
+            self._above_threshold_count = 0
+            if self._threshold_alert_active:
+                if speed_val <= hysteresis_floor:
+                    self._below_hysteresis_count += 1
+                    if self._below_hysteresis_count >= self._THRESHOLD_RESET_STREAK_REQUIRED:
+                        self._threshold_alert_active = False
+                        self._below_hysteresis_count = 0
+                else:
+                    self._below_hysteresis_count = 0
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -319,6 +377,9 @@ class MainWindow(QWidget):
         """Slot for speed_controller.speed_updated(download_speed, upload_speed)."""
         self.last_speeds = (download_speed, upload_speed)
         self._render_svg(download_speed, upload_speed)
+        show_upload = bool(self.settings.show_upload_speed)
+        display_speed = upload_speed if show_upload else download_speed
+        self._evaluate_speed_threshold_alert(display_speed)
 
     def on_connection_updated(self, status=None, strength=None):
         self.update_display()

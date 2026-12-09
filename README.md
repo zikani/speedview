@@ -192,7 +192,7 @@ Per-app traffic totals persist in `data_usage.db` (`0o600`), and per-application
 | `close_to_tray` | `true` | Keep background monitoring running when windows close |
 | `auto_update` | `true` | Background check + temp `.zip` stage & helper swap on new releases |
 | `last_update_check` | `0.0` | Unix timestamp of last GitHub Release check (3-day / `259200s` cooldown) |
-| `enable_notifications` | `true` | Enable desktop high-speed and test alerts |
+| `enable_notifications` | `false` | Enable desktop high-speed threshold alerts (edge-triggered with hysteresis) |
 | `notification_threshold` | `50` | High-speed alert threshold (Mbps) |
 
 ---

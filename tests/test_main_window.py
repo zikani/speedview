@@ -40,11 +40,13 @@ class DummyNetworkController(NetworkController):
 
 class DummySystemTray:
     def __init__(self, *args, **kwargs):
-        pass
+        self.messages = []
     def show(self):
         pass
     def update_icon(self, *args, **kwargs):
         pass
+    def show_message(self, title, message, *args, **kwargs):
+        self.messages.append((title, message))
 
 
 class TestMainWindowButtons(unittest.TestCase):
@@ -59,7 +61,7 @@ class TestMainWindowButtons(unittest.TestCase):
         cls._tray_patch.stop()
 
     def setUp(self):
-        self.settings = Settings()
+        self.settings = Settings(auto_load=False)
         self.speed_controller = DummySpeedController()
         self.network_controller = DummyNetworkController()
         self.window = MainWindow(self.settings, self.speed_controller, self.network_controller)
@@ -78,6 +80,70 @@ class TestMainWindowButtons(unittest.TestCase):
 
     def test_update_display_runs(self):
         self.window.update_display()
+
+    def test_high_speed_threshold_alert_debounced_hysteresis_and_cooldown(self):
+        self.window.tray = DummySystemTray()
+
+        # Opt-in by default so normal 50+ Mbps broadband does not spam fresh installs
+        self.assertFalse(self.settings.enable_notifications)
+        self.assertEqual(self.settings.notification_threshold, 50)
+
+        # Even if enabled, UI/connection refreshes and transient spikes must not alert
+        self.settings.enable_notifications = True
+        self.speed_controller.last_download_speed = 90.0
+        self.window.update_display()
+        self.window.on_connection_updated()
+        self.window.on_latency_updated(12)
+        self.assertEqual(self.window.tray.messages, [])
+
+        clock = [1000.0]
+        with patch("speedview.ui.main_window.time.monotonic", side_effect=lambda: clock[0]):
+            # 2-sample transient spike >= 50 Mbps does NOT alert
+            self.window.update_speed_display(62.0, 2.0)
+            clock[0] += 1.0
+            self.window.update_speed_display(58.0, 2.0)
+            self.assertEqual(self.window.tray.messages, [])
+
+            # Drop below threshold resets transient streak
+            clock[0] += 1.0
+            self.window.update_speed_display(12.0, 1.0)
+
+            # Active speed test suppresses threshold alerts
+            self.speed_controller.test_in_progress = True
+            for _ in range(4):
+                clock[0] += 1.0
+                self.window.update_speed_display(85.0, 10.0)
+            self.assertEqual(self.window.tray.messages, [])
+            self.speed_controller.test_in_progress = False
+
+            # Sustained 3 consecutive samples >= 50 Mbps fires ONCE (edge-triggered)
+            for _ in range(3):
+                clock[0] += 1.0
+                self.window.update_speed_display(64.5, 4.0)
+            self.assertEqual(len(self.window.tray.messages), 1)
+            self.assertIn("64.50 Mbps", self.window.tray.messages[0][1])
+
+            # Staying >= 50 Mbps even well past 60s/300s cooldown NEVER re-triggers
+            for _ in range(10):
+                clock[0] += 120.0
+                self.window.update_speed_display(75.0, 5.0)
+            self.assertEqual(len(self.window.tray.messages), 1)
+
+            # Fluctuating between 45 and 55 Mbps (above 40 Mbps hysteresis floor) does NOT re-arm
+            for spd in (45.0, 55.0, 42.0, 58.0, 59.0, 60.0):
+                clock[0] += 400.0
+                self.window.update_speed_display(spd, 2.0)
+            self.assertEqual(len(self.window.tray.messages), 1)
+
+            # Dropping <= 40 Mbps for 2 consecutive samples re-arms; new sustained excursion after cooldown alerts once
+            self.window.update_speed_display(35.0, 1.0)
+            clock[0] += 1.0
+            self.window.update_speed_display(20.0, 1.0)
+            clock[0] += 400.0
+            for _ in range(3):
+                clock[0] += 1.0
+                self.window.update_speed_display(55.0, 2.0)
+            self.assertEqual(len(self.window.tray.messages), 2)
 
     def test_firewall_button_replaces_float_region_and_preserves_other_hit_targets(self):
         from PyQt5.QtCore import QPoint, Qt

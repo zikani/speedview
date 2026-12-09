@@ -469,8 +469,8 @@ class SettingsDialog(QDialog):
         layout = QFormLayout()
         layout.setSpacing(10)
 
-        self.enable_notifications_checkbox = QCheckBox("Enable desktop high-speed & speed-test alerts")
-        self.enable_notifications_checkbox.setToolTip("Enable system tray notifications")
+        self.enable_notifications_checkbox = QCheckBox("Enable desktop high-speed threshold alerts")
+        self.enable_notifications_checkbox.setToolTip("Alert once when sustained speed exceeds the threshold below")
         layout.addRow("", self.enable_notifications_checkbox)
 
         self.notification_threshold = QSpinBox()

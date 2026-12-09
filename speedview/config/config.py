@@ -132,8 +132,8 @@ DEFAULT_START_ON_STARTUP = False
 DEFAULT_MINIMIZE_TO_TRAY = True
 DEFAULT_SHOW_UPLOAD_SPEED = False
 DEFAULT_CLOSE_TO_TRAY = True  # Added default close to tray
-DEFAULT_ENABLE_NOTIFICATIONS = True  # Added default notifications
-DEFAULT_NOTIFICATION_THRESHOLD = 50  # Added default threshold
+DEFAULT_ENABLE_NOTIFICATIONS = False  # Opt-in high-speed threshold alerts
+DEFAULT_NOTIFICATION_THRESHOLD = 50  # Default high-speed threshold (Mbps)
 DEFAULT_SPEED_UNIT = "Mbps"  # Added default speed unit
 
 # New settings for help and update
