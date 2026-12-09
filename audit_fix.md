@@ -124,3 +124,22 @@ These are machine-generated cache artifacts, not project source. Remove them fro
 SV-01 through SV-04 remain open / regression guards as previously documented. The unchanged `speedview/platform/windows/windivert_engine.py` blob is `22c9c0321ef687660ab42d259e9af6c2406a5ad6` (451 lines); `speedview/update/updater.py` remains `e36645c8e28d05bca2135d5c1789b56a908ff576` (1,787 lines); `speedview/models/data_usage.py` is currently blob `6dc0156af9bec815e79c322b2bef9a710d86f986` (337 lines). Preserve the existing estimate disclosure, PID-instance identity remediation and fail-open telemetry requirements. The stronger updater controls previously identified remain a positive regression guard, not a reason to skip adversarial tests.
 
 **Validation boundary:** This was static source inspection of the new preview/bootstrap path and commit contents. No public endpoint was probed, no Windows driver enforcement was run, and no tests were executed as part of this documentation update.
+
+
+## Update — pushed commit review (9 Dec 2026, second pass)
+
+**Commit reviewed:** `d6b04c1834d1b61ef0806d791f9a73a639da057b` — `refactor(notifications): opt-out high-speed alerts with streak and hysteresis`.
+
+### Change review
+
+- Fresh-install default for `enable_notifications` changes from true to false; the README and settings UI now describe high-speed threshold alerts as opt-in. This is a sensible noise-reduction change.
+- `MainWindow._evaluate_speed_threshold_alert()` validates finite, non-negative speed and a finite positive threshold; suppresses alerts during speed tests; requires three consecutive samples above threshold; re-arms only after two samples at or below 80% of threshold; and applies a five-minute cooldown. The notification is edge-triggered rather than repeated every cooldown while speed remains high.
+- The new test exercises transient spikes, speed-test suppression, sustained threshold crossing, hysteresis and re-arming. This is useful targeted coverage.
+
+### Remaining verification items (not confirmed defects)
+
+- The three-sample streak has no minimum elapsed-time requirement. Its meaning as “sustained” depends on the actual sampling cadence of `speed_updated`; verify the controller emits bounded, predictable samples and test rapid duplicate callbacks.
+- Test settings changes while an alert is active, notification disable/re-enable during cooldown, missing tray support, and a tray notification raising an exception. In the current method the active/cooldown state is updated before calling `show_message`, so a delivery failure is not retried automatically.
+- Confirm old user settings retain their explicit preference while only new installations receive the false default.
+
+**Disposition:** No confirmed production defect was established in this commit's notification change. SV-01 through SV-08 remain as previously recorded; this commit does not address the data-attribution, PID-reuse, enforcement-degraded-state or updater findings. No test suite was run as part of this static review.
