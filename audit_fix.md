@@ -143,3 +143,22 @@ SV-01 through SV-04 remain open / regression guards as previously documented. Th
 - Confirm old user settings retain their explicit preference while only new installations receive the false default.
 
 **Disposition:** No confirmed production defect was established in this commit's notification change. SV-01 through SV-08 remain as previously recorded; this commit does not address the data-attribution, PID-reuse, enforcement-degraded-state or updater findings. No test suite was run as part of this static review.
+
+
+## Latest commit re-audit — 9 Dec 2026
+
+**Commit:** `e001c992d6b807118396f8195d685ef2b8748619` — `test(tests): preserve existing pip.conf state in lifecycle tests`.
+
+### Review
+
+The test now snapshots the existing `/etc/pip.conf` bytes before exercising the development dependency bootstrap and compares the bytes afterwards. This corrects the earlier test's false assumption that the file must not exist at all; a pre-existing system configuration should be preserved, not treated as a failure. The test also continues to assert that the bootstrap's intercepted file opens do not target `/etc/pip.conf`.
+
+**CI evidence:** The workflow run for this commit completed successfully. The commit also adds a 204-line transcript under `public/assets/aistudio/` whose captured run still shows the old test failing at `assertFalse(os.path.exists("/etc/pip.conf"))`. That transcript is stale relative to the changed test in this same commit and should not be presented as the latest result. Remove it from public assets and retain test output as workflow artifacts.
+
+### New finding SV-09 — stale failing test transcript committed as public asset
+**Severity: Low (release hygiene / misleading CI evidence)**  
+**Location:** `public/assets/aistudio/Paste_December_09__2026_-_3_11PM_e0f0ec69`.
+
+The committed transcript records 1 failed test and 2 skipped tests from the pre-fix assertion, while the commit changes that assertion and the actual GitHub Actions run for this commit succeeds. It can mislead reviewers and unnecessarily ships CI output. Remove the file; do not infer a current test failure from this historical transcript.
+
+**Disposition:** The pip.conf test correction is accepted. SV-01 through SV-08 remain as previously documented; SV-09 is repository hygiene, not a runtime vulnerability. No local test suite was run during this review.
