@@ -134,6 +134,27 @@ class TestSettingsValidation(unittest.TestCase):
             dlg.close()
             dlg.deleteLater()
 
+    def test_new_install_defaults_vs_existing_user_notification_preference(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fresh_cfg = os.path.join(tmpdir, "fresh.json")
+            fresh = Settings(config_file=fresh_cfg)
+            self.assertFalse(fresh.enable_notifications)
+            self.assertEqual(fresh.notification_threshold, 50)
+
+            existing_cfg = os.path.join(tmpdir, "existing.json")
+            with open(existing_cfg, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "settings_version": 2,
+                        "enable_notifications": True,
+                        "notification_threshold": 75,
+                    },
+                    f,
+                )
+            loaded = Settings(config_file=existing_cfg)
+            self.assertTrue(loaded.enable_notifications)
+            self.assertEqual(loaded.notification_threshold, 75)
+
 
 if __name__ == "__main__":
     unittest.main()

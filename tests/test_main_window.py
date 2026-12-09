@@ -145,6 +145,104 @@ class TestMainWindowButtons(unittest.TestCase):
                 self.window.update_speed_display(55.0, 2.0)
             self.assertEqual(len(self.window.tray.messages), 2)
 
+    def test_threshold_alert_rapid_callbacks_settings_changes_missing_tray_and_retry(self):
+        from speedview.controllers.speed_controller import SpeedController
+
+        self.window.tray = DummySystemTray()
+        self.settings.enable_notifications = True
+        self.settings.notification_threshold = 50
+
+        clock = [2000.0]
+        with patch("speedview.ui.main_window.time.monotonic", side_effect=lambda: clock[0]):
+            # 1. Rapid duplicate callbacks within < 2.0s must NOT trigger even with > 3 calls
+            for _ in range(8):
+                clock[0] += 0.1
+                self.window.update_speed_display(90.0, 2.0)
+            self.assertEqual(self.window.tray.messages, [])
+
+            # Once sustained duration reaches >= 2.0s across samples, triggers once
+            clock[0] += 2.0
+            self.window.update_speed_display(90.0, 2.0)
+            self.assertEqual(len(self.window.tray.messages), 1)
+
+            # 2. Disable -> re-enable during cooldown resets active state/streak but still honors cooldown
+            self.settings.enable_notifications = False
+            self.window.update_speed_display(90.0, 2.0)
+            self.settings.enable_notifications = True
+            for _ in range(4):
+                clock[0] += 1.0
+                self.window.update_speed_display(90.0, 2.0)
+            self.assertEqual(len(self.window.tray.messages), 1)
+
+            # 3. Changing notification_threshold while active resets active latch without bypassing cooldown
+            self.settings.notification_threshold = 40
+            for _ in range(4):
+                clock[0] += 1.0
+                self.window.update_speed_display(90.0, 2.0)
+            self.assertEqual(len(self.window.tray.messages), 1)
+
+            # After cooldown expires, new sustained excursion at updated threshold alerts once
+            clock[0] += 350.0
+            for _ in range(3):
+                clock[0] += 1.2
+                self.window.update_speed_display(45.0, 2.0)
+            self.assertEqual(len(self.window.tray.messages), 2)
+
+            # 4. Missing tray support (None or object without show_message) does not raise or latch
+            self.window.update_speed_display(10.0, 1.0)
+            clock[0] += 1.0
+            self.window.update_speed_display(10.0, 1.0)
+            self.assertFalse(self.window._threshold_alert_active)
+            clock[0] += 350.0
+            self.window.tray = None
+            for _ in range(4):
+                clock[0] += 1.0
+                self.window.update_speed_display(80.0, 2.0)
+            self.assertFalse(self.window._threshold_alert_active)
+            self.window.tray = object()
+            clock[0] += 1.0
+            self.window.update_speed_display(80.0, 2.0)
+            self.assertFalse(self.window._threshold_alert_active)
+
+            # 5. Tray delivery raising an exception must not consume cooldown or latch, allowing retry
+            failing_tray = DummySystemTray()
+            attempts = {"n": 0}
+
+            def _flaky_show(title, message, *args, **kwargs):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("tray DBus unavailable")
+                failing_tray.messages.append((title, message))
+
+            failing_tray.show_message = _flaky_show
+            self.window.tray = failing_tray
+            for _ in range(3):
+                clock[0] += 1.0
+                self.window.update_speed_display(80.0, 2.0)
+            self.assertEqual(attempts["n"], 1)
+            self.assertFalse(self.window._threshold_alert_active)
+            self.assertEqual(failing_tray.messages, [])
+
+            # Immediate retry succeeds on next sample without waiting 300s cooldown
+            clock[0] += 1.0
+            self.window.update_speed_display(80.0, 2.0)
+            self.assertEqual(attempts["n"], 2)
+            self.assertTrue(self.window._threshold_alert_active)
+            self.assertEqual(len(failing_tray.messages), 1)
+
+        # 6. SpeedController interval bounds clamp sub-100ms, excessive, and NaN intervals cleanly
+        sc = SpeedController(Settings(auto_load=False))
+        try:
+            sc.set_update_interval(0.001)
+            self.assertGreaterEqual(sc.settings.update_interval, 0.1)
+            self.assertGreaterEqual(sc.timer.interval(), 100)
+            sc.set_update_interval(float("nan"))
+            self.assertEqual(sc.settings.update_interval, 1.0)
+            sc.set_update_interval(999.0)
+            self.assertEqual(sc.settings.update_interval, 60.0)
+        finally:
+            sc.stop()
+
     def test_firewall_button_replaces_float_region_and_preserves_other_hit_targets(self):
         from PyQt5.QtCore import QPoint, Qt
         from PyQt5.QtGui import QMouseEvent

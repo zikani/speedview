@@ -1,4 +1,5 @@
 import logging
+import math
 import platform
 import subprocess
 import threading
@@ -36,8 +37,18 @@ class SpeedController(QObject):
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_speed)
-        interval_ms = max(100, int(float(getattr(self.settings, "update_interval", 1.0)) * 1000))
-        self.timer.start(interval_ms)
+        interval_sec = self._coerce_interval_seconds(getattr(self.settings, "update_interval", 1.0))
+        self.timer.start(int(round(interval_sec * 1000)))
+
+    @staticmethod
+    def _coerce_interval_seconds(interval) -> float:
+        try:
+            val = float(interval)
+        except (TypeError, ValueError):
+            return 1.0
+        if not math.isfinite(val):
+            return 1.0
+        return min(60.0, max(0.1, val))
 
     def _reset_baseline_locked(self):
         self.prev_bytes_recv = 0
@@ -146,11 +157,11 @@ class SpeedController(QObject):
             logging.exception("Error updating speed: %s", e)
 
     def set_update_interval(self, interval):
-        """Change the update interval."""
-        val = max(0.1, float(interval))
+        """Change the update interval safely within [0.1s, 60.0s]."""
+        val = self._coerce_interval_seconds(interval)
         self.settings.update_interval = val
         try:
-            self.timer.setInterval(max(100, int(val * 1000)))
+            self.timer.setInterval(int(round(val * 1000)))
         except RuntimeError:
             pass
 

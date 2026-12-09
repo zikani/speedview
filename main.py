@@ -18,7 +18,7 @@ _DEV_BOOTSTRAP_STATUS = {
     "degraded": False,
     "error": None,
 }
-_DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 120
+_DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 240
 
 
 def _is_port_open(port: int, host: str = '127.0.0.1') -> bool:
@@ -199,7 +199,7 @@ def _ensure_dev_preview_dependencies(
     httpd = None
     try:
         if not _is_port_open(port, host="127.0.0.1"):
-            httpd = _LoaderServer(("0.0.0.0", port), _LoaderHandler)
+            httpd = _LoaderServer(("127.0.0.1", port), _LoaderHandler)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
         apt_env = os.environ.copy()
@@ -217,6 +217,11 @@ def _ensure_dev_preview_dependencies(
                 "python3-venv",
                 "python3-pyqt5",
                 "python3-pyqt5.qtsvg",
+                "python3-psutil",
+                "python3-requests",
+                "python3-packaging",
+                "python3-cryptography",
+                "speedtest-cli",
                 "xvfb",
                 "xauth",
                 "x11vnc",
@@ -232,22 +237,24 @@ def _ensure_dev_preview_dependencies(
             timeout=command_timeout,
         )
 
-        project_root = os.path.dirname(os.path.abspath(__file__))
-        req_file = os.path.join(project_root, "requirements.txt")
-        if os.path.isfile(req_file):
-            target_venv = venv_dir or os.path.join(project_root, ".venv")
-            venv_python = os.path.join(target_venv, "bin", "python")
-            if not os.path.isfile(venv_python):
+        deps_ok_after, missing_mods_after, _ = probe_fn()
+        if not deps_ok_after and missing_mods_after:
+            project_root = os.path.dirname(os.path.abspath(__file__))
+            req_file = os.path.join(project_root, "requirements.txt")
+            if os.path.isfile(req_file):
+                target_venv = venv_dir or os.path.join(project_root, ".venv")
+                venv_python = os.path.join(target_venv, "bin", "python")
+                if not os.path.isfile(venv_python):
+                    run_fn(
+                        [sys.executable, "-m", "venv", "--system-site-packages", target_venv],
+                        check=True,
+                        timeout=command_timeout,
+                    )
                 run_fn(
-                    [sys.executable, "-m", "venv", "--system-site-packages", target_venv],
+                    [venv_python, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", req_file],
                     check=True,
                     timeout=command_timeout,
                 )
-            run_fn(
-                [venv_python, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", req_file],
-                check=True,
-                timeout=command_timeout,
-            )
         return {"ok": True, "degraded": False, "error": None}
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as exc:
         err = f"Dev preview dependency bootstrap failed ({exc}); falling back to offscreen mode."

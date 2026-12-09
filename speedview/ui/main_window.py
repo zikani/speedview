@@ -47,6 +47,7 @@ class MainWindow(QWidget):
     background_update_ready = pyqtSignal(str, str)
 
     _THRESHOLD_STREAK_REQUIRED = 3
+    _THRESHOLD_MIN_SUSTAINED_SECONDS = 2.0
     _THRESHOLD_RESET_STREAK_REQUIRED = 2
     _THRESHOLD_HYSTERESIS_RATIO = 0.80
     _THRESHOLD_COOLDOWN_SECONDS = 300.0
@@ -71,6 +72,7 @@ class MainWindow(QWidget):
         self._last_threshold_alert = float("-inf")
         self._threshold_alert_active = False
         self._above_threshold_count = 0
+        self._above_threshold_since = None
         self._below_hysteresis_count = 0
         self._last_threshold_setting = None
         self._force_quit = False
@@ -305,6 +307,7 @@ class MainWindow(QWidget):
     def _reset_threshold_alert_state(self):
         self._threshold_alert_active = False
         self._above_threshold_count = 0
+        self._above_threshold_since = None
         self._below_hysteresis_count = 0
 
     def _evaluate_speed_threshold_alert(self, display_speed):
@@ -315,6 +318,7 @@ class MainWindow(QWidget):
 
         if getattr(self.speed_controller, 'test_in_progress', False) or self._test_dialog is not None:
             self._above_threshold_count = 0
+            self._above_threshold_since = None
             return
 
         if self.tray is None or not hasattr(self.tray, 'show_message'):
@@ -338,21 +342,30 @@ class MainWindow(QWidget):
 
         if speed_val >= threshold:
             self._below_hysteresis_count = 0
+            if self._above_threshold_since is None:
+                self._above_threshold_since = now
             self._above_threshold_count += 1
+            sustained_elapsed = now - self._above_threshold_since
             if (
                 not self._threshold_alert_active
                 and self._above_threshold_count >= self._THRESHOLD_STREAK_REQUIRED
+                and sustained_elapsed >= self._THRESHOLD_MIN_SUSTAINED_SECONDS
                 and (now - self._last_threshold_alert) >= self._THRESHOLD_COOLDOWN_SECONDS
             ):
+                thresh_label = int(threshold) if threshold.is_integer() else threshold
+                try:
+                    self.tray.show_message(
+                        "High Network Speed Alert",
+                        f"Sustained speed reached {speed_val:.2f} Mbps (threshold: {thresh_label} Mbps)",
+                    )
+                except Exception as exc:
+                    logging.warning("Failed to deliver high-speed tray notification: %s", exc)
+                    return
                 self._threshold_alert_active = True
                 self._last_threshold_alert = now
-                thresh_label = int(threshold) if threshold.is_integer() else threshold
-                self.tray.show_message(
-                    "High Network Speed Alert",
-                    f"Sustained speed reached {speed_val:.2f} Mbps (threshold: {thresh_label} Mbps)",
-                )
         else:
             self._above_threshold_count = 0
+            self._above_threshold_since = None
             if self._threshold_alert_active:
                 if speed_val <= hysteresis_floor:
                     self._below_hysteresis_count += 1
