@@ -77,3 +77,50 @@ The current updater includes Ed25519 signature verification, trusted-origin vali
 ## Audit limitations
 
 This is a focused deep review of the data attribution and Windows packet-enforcement path plus updater security entry points. It does not claim every UI, installer, COM provider, Windows helper, settings model or test has been line-reviewed. Windows runtime and driver behaviour still require isolated Windows integration tests.
+
+
+## Update — current-main commit review (9 Dec 2026)
+
+**New source commit reviewed:** `edd27f2830ccea27a2b839ba48079d81f89b64b1` — `chore(main): add auto-reinstallation handler for dev preview dependencies`. It adds dependency bootstrapping and changes the headless X11/noVNC startup path in `main.py`; the existing WinDivert and updater blobs remain unchanged.
+
+### New finding SV-05 — dev-preview VNC bridge can expose an unauthenticated desktop
+**Severity: Critical when the preview port is publicly reachable**  
+**Locations:** `main.py:65–70, 217–220, 254–270, 319–321`.
+
+Preview mode is inferred from a numeric `PORT` environment variable rather than a dedicated opt-in. The startup path launches `x11vnc` with `-nopw` (line 262) and then launches websockify on the preview port without configuring authentication or an explicit loopback bind (219–220). Websockify's default listener is externally reachable on typical hosted preview environments; the local-only x11vnc listener does not protect a publicly exposed websocket proxy. A remote visitor able to reach the preview port may therefore control the desktop through noVNC.
+
+**Required fix:** Make this bridge explicitly opt-in with a separate secret configuration; bind to loopback by default and rely on a verified authenticated tunnel/reverse proxy for remote access. If public preview is a required feature, enforce per-session authentication, strict Origin validation, connection limits and a short-lived token. Never start an unauthenticated desktop bridge merely because `PORT` is set.
+
+**Required tests:** Verify default startup never opens a public VNC/websocket listener; verify unauthenticated websocket upgrades are rejected; verify valid short-lived credentials work; test process cleanup after startup failure and shutdown.
+
+### New finding SV-06 — dependency probe can throw before the auto-install fallback runs
+**Severity: High (bootstrap reliability)**  
+**Location:** `main.py:85–88`.
+
+The first required module is `PyQt5.QtSvg`, passed directly to `importlib.util.find_spec()`. If the parent package `PyQt5` is absent, Python can raise `ModuleNotFoundError` while resolving the dotted module name instead of returning `None`. That exception occurs before the function's installation try/except block (which begins later), so the exact missing-PyQt5 condition the bootstrap is intended to repair can abort startup before apt installation is attempted.
+
+**Required fix:** Probe `PyQt5` first, then probe `PyQt5.QtSvg` only when the parent exists; catch `ImportError`/ `ModuleNotFoundError` per module and treat them as missing dependencies. Put the full detection and installation sequence behind explicit error handling.
+
+**Required tests:** Mock `find_spec("PyQt5")` returning `None`; assert detection reports missing dependencies and continues to the installer path without raising. Also test a present parent with missing QtSvg.
+
+### New finding SV-07 — root bootstrap makes unbounded global package-manager and pip changes
+**Severity: High (deployment integrity / availability)**  
+**Locations:** `main.py:93, 133–170`.
+
+When running as root in preview mode, the code runs `apt-get update`, `apt-get install` and `pip install -r requirements.txt` with `check=False` and no timeout. It also writes a system-wide `/etc/pip.conf` setting `break-system-packages = true` when that file is absent. Failures are therefore not reliably surfaced, package-manager commands can stall startup indefinitely, and a per-project preview helper changes global Python package-management policy. The package set is not isolated to a project virtual environment.
+
+**Required fix:** Prefer a prebuilt reproducible image or project virtual environment. Do not modify global pip configuration. Pin and verify dependency inputs, set command timeouts, check exit codes, and report a clear degraded startup state instead of continuing as if installation succeeded. Require explicit opt-in before any root-level package installation.
+
+**Required tests:** Simulate apt/pip non-zero exits and hangs; assert bounded startup and actionable error state. Verify `/etc/pip.conf` is never created or modified.
+
+### New finding SV-08 — generated Ruff cache files are committed
+**Severity: Low (repository hygiene)**  
+**Location:** commit `edd27f2830ccea27a2b839ba48079d81f89b64b1` adds four files under `.ruff_cache/0.17.6/`.
+
+These are machine-generated cache artifacts, not project source. Remove them from version control and ensure `.ruff_cache/` is ignored. Confirm the ignore rule is present and tracked cache files are removed from the index.
+
+### Prior findings status
+
+SV-01 through SV-04 remain open / regression guards as previously documented. The unchanged `speedview/platform/windows/windivert_engine.py` blob is `22c9c0321ef687660ab42d259e9af6c2406a5ad6` (451 lines); `speedview/update/updater.py` remains `e36645c8e28d05bca2135d5c1789b56a908ff576` (1,787 lines); `speedview/models/data_usage.py` is currently blob `6dc0156af9bec815e79c322b2bef9a710d86f986` (337 lines). Preserve the existing estimate disclosure, PID-instance identity remediation and fail-open telemetry requirements. The stronger updater controls previously identified remain a positive regression guard, not a reason to skip adversarial tests.
+
+**Validation boundary:** This was static source inspection of the new preview/bootstrap path and commit contents. No public endpoint was probed, no Windows driver enforcement was run, and no tests were executed as part of this documentation update.
