@@ -183,6 +183,11 @@ class TestApplicationLifecycle(unittest.TestCase):
 
         # 2. Dev bootstrap passes timeouts & check=True, handles TimeoutExpired and CalledProcessError,
         # and never creates/writes /etc/pip.conf
+        pip_conf_before = None
+        if os.path.exists("/etc/pip.conf"):
+            with open("/etc/pip.conf", "rb") as pf:
+                pip_conf_before = pf.read()
+
         with tempfile.TemporaryDirectory() as td:
             with patch.dict(os.environ, env_base, clear=True), \
                  patch("main.platform.system", return_value="Linux"), \
@@ -220,7 +225,12 @@ class TestApplicationLifecycle(unittest.TestCase):
 
                 for call_args in open_spy.call_args_list:
                     self.assertNotIn("/etc/pip.conf", str(call_args.args[0]))
-                self.assertFalse(os.path.exists("/etc/pip.conf"))
+
+        pip_conf_after = None
+        if os.path.exists("/etc/pip.conf"):
+            with open("/etc/pip.conf", "rb") as pf:
+                pip_conf_after = pf.read()
+        self.assertEqual(pip_conf_after, pip_conf_before)
 
 
 if __name__ == "__main__":

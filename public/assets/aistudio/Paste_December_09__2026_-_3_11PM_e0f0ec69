@@ -1,0 +1,204 @@
+Run xvfb-run -a coverage run -m unittest discover -s tests -v
+test_close_to_tray_false_quits_and_stops_controllers_and_closes_db (test_application_lifecycle.TestApplicationLifecycle.test_close_to_tray_false_quits_and_stops_controllers_and_closes_db) ... ok
+test_dev_preview_enabled_in_unfrozen_dev_with_port_and_cleanup (test_application_lifecycle.TestApplicationLifecycle.test_dev_preview_enabled_in_unfrozen_dev_with_port_and_cleanup) ... ok
+test_frozen_binary_never_starts_dev_vnc_server (test_application_lifecycle.TestApplicationLifecycle.test_frozen_binary_never_starts_dev_vnc_server) ... ok
+test_posix_single_instance_lock_and_cross_process_conflict (test_application_lifecycle.TestApplicationLifecycle.test_posix_single_instance_lock_and_cross_process_conflict) ... ok
+test_sv06_dependency_probe_handles_missing_pyqt5_and_missing_qtsvg_without_raising (test_application_lifecycle.TestApplicationLifecycle.test_sv06_dependency_probe_handles_missing_pyqt5_and_missing_qtsvg_without_raising) ... ok
+test_sv07_bootstrap_enforces_timeouts_reports_failures_and_never_touches_pip_conf (test_application_lifecycle.TestApplicationLifecycle.test_sv07_bootstrap_enforces_timeouts_reports_failures_and_never_touches_pip_conf) ... WARNING:root:Missing dev preview dependencies (PyQt5).
+ERROR:root:Dev preview dependency bootstrap failed (Command '['apt-get', 'update', '-qq']' timed out after 15 seconds); falling back to offscreen mode.
+ERROR:root:Dev preview dependency bootstrap failed (Command '['apt-get', 'update', '-qq']' returned non-zero exit status 100.); falling back to offscreen mode.
+FAIL
+test_tray_unavailable_prevents_stranding_in_hidden_background (test_application_lifecycle.TestApplicationLifecycle.test_tray_unavailable_prevents_stranding_in_hidden_background) ... WARNING:root:System tray unavailable; keeping Float window visible instead of hiding.
+ok
+test_update_dialog_close_stops_running_worker_cleanly (test_application_lifecycle.TestApplicationLifecycle.test_update_dialog_close_stops_running_worker_cleanly) ... ok
+test_capability_probe_editions_psched_wmi_qwave_and_inbound_unsupported (test_bandwidth_limit_service.TestBandwidthLimitService.test_capability_probe_editions_psched_wmi_qwave_and_inbound_unsupported) ... ok
+test_elevation_uac_cancel_readback_mismatch_and_elevated_helper_allowlist (test_bandwidth_limit_service.TestBandwidthLimitService.test_elevation_uac_cancel_readback_mismatch_and_elevated_helper_allowlist) ... ok
+test_limit_validation_rejects_invalid_and_preserves_units (test_bandwidth_limit_service.TestBandwidthLimitService.test_limit_validation_rejects_invalid_and_preserves_units) ... ok
+test_uninstall_invokes_policy_cleanup (test_bandwidth_limit_service.TestBandwidthLimitService.test_uninstall_invokes_policy_cleanup) ... ok
+test_wmi_cim_apply_bytes_conversion_reconcile_update_remove_and_cleanup (test_bandwidth_limit_service.TestBandwidthLimitService.test_wmi_cim_apply_bytes_conversion_reconcile_update_remove_and_cleanup) ... ok
+test_default_settings (test_basic.TestSettings.test_default_settings) ... ok
+test_download_failure_and_empty_response_are_reported (test_controller_coverage.TestNetworkControllerAdditionalCoverage.test_download_failure_and_empty_response_are_reported) ... ok
+test_interface_details_virtual_wifi_disconnected_and_signal_helpers (test_controller_coverage.TestNetworkControllerAdditionalCoverage.test_interface_details_virtual_wifi_disconnected_and_signal_helpers) ... ok
+test_latency_success_stop_and_cache_invalidation (test_controller_coverage.TestNetworkControllerAdditionalCoverage.test_latency_success_stop_and_cache_invalidation) ... ok
+test_linux_wifi_iw_and_nmcli_fallback_parsers (test_controller_coverage.TestNetworkControllerAdditionalCoverage.test_linux_wifi_iw_and_nmcli_fallback_parsers) ... ok
+test_route_probe_and_link_speed_fallbacks (test_controller_coverage.TestNetworkControllerAdditionalCoverage.test_route_probe_and_link_speed_fallbacks) ... ok
+test_interval_interfaces_and_adapter_toggle_platforms (test_controller_coverage.TestSpeedControllerAdditionalCoverage.test_interval_interfaces_and_adapter_toggle_platforms) ... ERROR:root:Error getting network interfaces: denied
+Traceback (most recent call last):
+  File "/home/runner/work/speedview/speedview/speedview/controllers/speed_controller.py", line 176, in get_network_interfaces
+    stats = psutil.net_if_stats()
+            ^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1124, in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1128, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1183, in _execute_mock_call
+    raise effect
+OSError: denied
+WARNING:root:Refusing invalid interface name for toggle_network_adapter
+ok
+test_speed_test_worker_success_failure_and_stop_guard (test_controller_coverage.TestSpeedControllerAdditionalCoverage.test_speed_test_worker_success_failure_and_stop_guard) ... ERROR:root:Speed test failed: offline
+Traceback (most recent call last):
+  File "/home/runner/work/speedview/speedview/speedview/controllers/speed_controller.py", line 200, in _speed_test_thread
+    st = speedtest.Speedtest(timeout=12)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1124, in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1128, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1183, in _execute_mock_call
+    raise effect
+RuntimeError: offline
+ok
+test_attribution_method_and_estimated_rows (test_data_usage.TestDataUsageTracker.test_attribution_method_and_estimated_rows) ... ok
+test_dialog_bandwidth_controls_selection_validation_and_confirmation (test_data_usage.TestDataUsageTracker.test_dialog_bandwidth_controls_selection_validation_and_confirmation) ... ok
+test_dialog_reset_requires_confirmation (test_data_usage.TestDataUsageTracker.test_dialog_reset_requires_confirmation) ... ok
+test_no_sockets_falls_back_to_system_network_and_handles_access_denied (test_data_usage.TestDataUsageTracker.test_no_sockets_falls_back_to_system_network_and_handles_access_denied) ... ok
+test_schema_v1_migration_and_permissions_and_multi_instance_concurrency (test_data_usage.TestDataUsageTracker.test_schema_v1_migration_and_permissions_and_multi_instance_concurrency) ... ok
+test_sv01_equal_sockets_allocation_remains_estimated_and_decoupled_from_enforcement (test_data_usage.TestDataUsageTracker.test_sv01_equal_sockets_allocation_remains_estimated_and_decoupled_from_enforcement)
+SV-01: Equal socket counts allocate equally regardless of true byte volume, stay labelled Estimated, and never drive enforcement. ... ok
+test_com_allow_block_reset_idempotency_and_external_rule_preservation (test_firewall_service.TestFirewallService.test_com_allow_block_reset_idempotency_and_external_rule_preservation) ... ok
+test_com_hresult_exception_mapping (test_firewall_service.TestFirewallService.test_com_hresult_exception_mapping) ... ok
+test_discovery_handles_spaces_unicode_long_paths_dedup_and_ambiguous (test_firewall_service.TestFirewallService.test_discovery_handles_spaces_unicode_long_paths_dedup_and_ambiguous) ... ok
+test_gpo_disabled_profile_summary_com_readback_mismatch_and_elevation_paths (test_firewall_service.TestFirewallService.test_gpo_disabled_profile_summary_com_readback_mismatch_and_elevation_paths) ... ok
+test_non_windows_host_reports_unavailable_without_faking_rules (test_firewall_service.TestFirewallService.test_non_windows_host_reports_unavailable_without_faking_rules) ... ok
+test_unresolvable_missing_and_malformed_paths_cannot_receive_rules (test_firewall_service.TestFirewallService.test_unresolvable_missing_and_malformed_paths_cannot_receive_rules) ... ok
+test_closing_firewall_window_keeps_mainwindow_open_and_no_duplicate_windows (test_firewall_window.TestFirewallWindow.test_closing_firewall_window_keeps_mainwindow_open_and_no_duplicate_windows) ... ok
+test_firewall_window_renders_unresolved_warning_conflict_note_and_actions (test_firewall_window.TestFirewallWindow.test_firewall_window_renders_unresolved_warning_conflict_note_and_actions) ... ok
+test_floating_window_display (test_floating_window.TestFloatingWindow.test_floating_window_display) ... ok
+test_floating_window_network_change (test_floating_window.TestFloatingWindow.test_floating_window_network_change) ... ok
+test_install_upgrade_removes_stale_files_and_writes_manifest (test_installer_safety.TestInstallerSafety.test_install_upgrade_removes_stale_files_and_writes_manifest) ... ok
+test_scoped_process_termination_leaves_unrelated_instance_running (test_installer_safety.TestInstallerSafety.test_scoped_process_termination_leaves_unrelated_instance_running) ... ok
+test_startup_escaping_desktop_plist_and_registry (test_installer_safety.TestInstallerSafety.test_startup_escaping_desktop_plist_and_registry) ... ok
+test_uninstall_rejects_root_home_system_and_non_speedview_dirs (test_installer_safety.TestInstallerSafety.test_uninstall_rejects_root_home_system_and_non_speedview_dirs) ... ok
+test_firewall_button_replaces_float_region_and_preserves_other_hit_targets (test_main_window.TestMainWindowButtons.test_firewall_button_replaces_float_region_and_preserves_other_hit_targets) ... ok
+test_high_speed_threshold_alert_debounced_hysteresis_and_cooldown (test_main_window.TestMainWindowButtons.test_high_speed_threshold_alert_debounced_hysteresis_and_cooldown) ... ok
+test_svg_buttons_exist (test_main_window.TestMainWindowButtons.test_svg_buttons_exist) ... ok
+test_threshold_alert_rapid_callbacks_settings_changes_missing_tray_and_retry (test_main_window.TestMainWindowButtons.test_threshold_alert_rapid_callbacks_settings_changes_missing_tray_and_retry) ... WARNING:root:Failed to deliver high-speed tray notification: tray DBus unavailable
+ok
+test_update_display_runs (test_main_window.TestMainWindowButtons.test_update_display_runs) ... ok
+test_cached_interface_details_and_connection_info_formatting (test_network_controller.TestNetworkController.test_cached_interface_details_and_connection_info_formatting) ... ok
+test_chunked_upload_reader_progress_completion_and_cancellation (test_network_controller.TestNetworkController.test_chunked_upload_reader_progress_completion_and_cancellation) ... ok
+test_connection_status_worker_emits_only_changed_state_and_stop_blocks_start (test_network_controller.TestNetworkController.test_connection_status_worker_emits_only_changed_state_and_stop_blocks_start) ... ok
+test_connection_worker_resets_updating_flag_in_finally_on_exception (test_network_controller.TestNetworkController.test_connection_worker_resets_updating_flag_in_finally_on_exception) ... ERROR:root:Connection check worker error: boom
+Traceback (most recent call last):
+  File "/home/runner/work/speedview/speedview/speedview/controllers/network_controller.py", line 160, in _check_connection_thread
+    status, latency_ms = self._measure_tcp_connect_latency()
+                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1124, in __call__
+    return self._mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1128, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/unittest/mock.py", line 1183, in _execute_mock_call
+    raise effect
+RuntimeError: boom
+ok
+test_explicit_missing_interface_reports_unavailable_no_fallback (test_network_controller.TestNetworkController.test_explicit_missing_interface_reports_unavailable_no_fallback) ... ok
+test_interface_band_helpers_cover_boundaries_and_invalid_values (test_network_controller.TestNetworkController.test_interface_band_helpers_cover_boundaries_and_invalid_values) ... ok
+test_interface_details_formats_ipv4_ipv6_and_connection_types (test_network_controller.TestNetworkController.test_interface_details_formats_ipv4_ipv6_and_connection_types) ... ok
+test_interface_details_no_active_interface_and_wifi_signal (test_network_controller.TestNetworkController.test_interface_details_no_active_interface_and_wifi_signal) ... ok
+test_interface_resolution_handles_psutil_failure_and_fallback_candidates (test_network_controller.TestNetworkController.test_interface_resolution_handles_psutil_failure_and_fallback_candidates) ... ok
+test_latency_method_is_honest_tcp_connect (test_network_controller.TestNetworkController.test_latency_method_is_honest_tcp_connect) ... ok
+test_linux_default_route_uses_lowest_metric_and_handles_bad_route_file (test_network_controller.TestNetworkController.test_linux_default_route_uses_lowest_metric_and_handles_bad_route_file) ... ok
+test_linux_wifi_detection_from_wireless_quality_and_iwgetid (test_network_controller.TestNetworkController.test_linux_wifi_detection_from_wireless_quality_and_iwgetid) ... ok
+test_macos_wifi_parser_off_missing_and_connected (test_network_controller.TestNetworkController.test_macos_wifi_parser_off_missing_and_connected) ... ok
+test_measure_file_speed_success_and_upload_partial_failure (test_network_controller.TestNetworkController.test_measure_file_speed_success_and_upload_partial_failure) ... ok
+test_route_aware_interface_selection (test_network_controller.TestNetworkController.test_route_aware_interface_selection) ... ok
+test_tcp_port53_blocked_reports_disconnected_none_latency (test_network_controller.TestNetworkController.test_tcp_port53_blocked_reports_disconnected_none_latency) ... ok
+test_windows_wifi_parser_connected_disconnected_and_command_failure (test_network_controller.TestNetworkController.test_windows_wifi_parser_connected_disconnected_and_command_failure) ... ok
+test_allowlist_blocks_method_shadowing_and_unknown_keys (test_settings_validation.TestSettingsValidation.test_allowlist_blocks_method_shadowing_and_unknown_keys) ... WARNING:speedview.models.settings:Ignoring unknown configuration key(s): save, load, __dict__, __class__, arbitrary_key
+ok
+test_atomic_save_handles_readonly_dir_cleanly (test_settings_validation.TestSettingsValidation.test_atomic_save_handles_readonly_dir_cleanly) ... ok
+test_malformed_types_nan_inf_bounds_units_and_urls_reset_cleanly (test_settings_validation.TestSettingsValidation.test_malformed_types_nan_inf_bounds_units_and_urls_reset_cleanly) ... WARNING:speedview.models.settings:Error loading settings from /tmp/tmpmh61hm1y/conf.json (Configuration root must be a JSON object.); using clean defaults.
+WARNING:speedview.models.settings:Error loading settings from /tmp/tmpmh61hm1y/conf.json (Expecting ',' delimiter: line 1 column 18 (char 17)); using clean defaults.
+ok
+test_new_install_defaults_vs_existing_user_notification_preference (test_settings_validation.TestSettingsValidation.test_new_install_defaults_vs_existing_user_notification_preference) ... ok
+test_restore_defaults_persists_and_syncs_startup_in_dialog (test_settings_validation.TestSettingsValidation.test_restore_defaults_persists_and_syncs_startup_in_dialog) ... ok
+test_v1_to_v2_migration_and_atomic_save_permissions (test_settings_validation.TestSettingsValidation.test_v1_to_v2_migration_and_atomic_save_permissions) ... ok
+test_counter_reset_rebaselines_without_spike (test_speed_controller.TestSpeedController.test_counter_reset_rebaselines_without_spike) ... ok
+test_first_sample_is_baseline_only (test_speed_controller.TestSpeedController.test_first_sample_is_baseline_only) ... ok
+test_interface_switch_resets_baseline (test_speed_controller.TestSpeedController.test_interface_switch_resets_baseline) ... ok
+test_missing_selected_adapter_never_falls_back_to_aggregate (test_speed_controller.TestSpeedController.test_missing_selected_adapter_never_falls_back_to_aggregate) ... ok
+test_uses_monotonic_elapsed_time_for_delayed_timer (test_speed_controller.TestSpeedController.test_uses_monotonic_elapsed_time_for_delayed_timer) ... ok
+test_about_and_update_dialogs_changelogs (test_ui_and_packaging.TestUIAndPackaging.test_about_and_update_dialogs_changelogs) ... ok
+test_packaging_icns_and_inno_setup_script (test_ui_and_packaging.TestUIAndPackaging.test_packaging_icns_and_inno_setup_script) ... ok
+test_settings_dialog_and_tray_sync (test_ui_and_packaging.TestUIAndPackaging.test_settings_dialog_and_tray_sync) ... ok
+test_svg_updates_and_branding_icons (test_ui_and_packaging.TestUIAndPackaging.test_svg_updates_and_branding_icons) ... ok
+test_window_float_and_child_transitions (test_ui_and_packaging.TestUIAndPackaging.test_window_float_and_child_transitions) ... ok
+test_manifest_parser_accepts_comments_and_normalizes_hashes (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_manifest_parser_accepts_comments_and_normalizes_hashes) ... ok
+test_payload_layout_helpers_and_validation (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_payload_layout_helpers_and_validation) ... ok
+test_platform_asset_selection_and_signed_manifest_pairing (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_platform_asset_selection_and_signed_manifest_pairing) ... ok
+test_release_merge_and_version_filter (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_release_merge_and_version_filter) ... ok
+test_release_normalization_validation_and_markdown (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_release_normalization_validation_and_markdown) ... ok
+test_resolve_payload_directory_binary_and_zip (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_resolve_payload_directory_binary_and_zip) ... ok
+test_safe_zip_extraction_and_missing_archive (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_safe_zip_extraction_and_missing_archive) ... ok
+test_url_validation_rejects_credentials_control_characters_and_untrusted_hosts (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_url_validation_rejects_credentials_control_characters_and_untrusted_hosts) ... ok
+test_version_and_archive_helpers (test_updater_coverage_paths.TestUpdaterCoveragePaths.test_version_and_archive_helpers) ... ok
+test_aborts_when_running_pid_never_exits_and_preserves_original_install (test_updater_installation.TestUpdaterInstallation.test_aborts_when_running_pid_never_exits_and_preserves_original_install) ... ok
+test_onedir_upgrade_removes_stale_files_and_preserves_uninstaller_and_manifest (test_updater_installation.TestUpdaterInstallation.test_onedir_upgrade_removes_stale_files_and_preserves_uninstaller_and_manifest) ... ok
+test_rejects_payload_missing_expected_binary (test_updater_installation.TestUpdaterInstallation.test_rejects_payload_missing_expected_binary) ... ERROR:speedview.update.updater:Installation failed: Staged single-file payload 'README.txt' does not match an expected executable.
+ok
+test_rollback_restores_backup_when_replacement_fails (test_updater_installation.TestUpdaterInstallation.test_rollback_restores_backup_when_replacement_fails) ... ok
+test_source_zipball_install_with_spaces_in_target (test_updater_installation.TestUpdaterInstallation.test_source_zipball_install_with_spaces_in_target) ... ok
+test_sv04_double_failure_during_swap_and_rollback_preserves_diagnostics_and_staging (test_updater_installation.TestUpdaterInstallation.test_sv04_double_failure_during_swap_and_rollback_preserves_diagnostics_and_staging) ... ok
+test_sv04_wait_pid_race_proceeds_once_target_process_exits_before_deadline (test_updater_installation.TestUpdaterInstallation.test_sv04_wait_pid_race_proceeds_once_target_process_exits_before_deadline) ... ok
+test_archive_quotas_traversal_duplicate_symlink_and_truncated (test_updater_security.TestUpdaterSecurity.test_archive_quotas_traversal_duplicate_symlink_and_truncated) ... /opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/zipfile.py:1606: UserWarning: Duplicate name: 'a.txt'
+  return self._open_to_write(zinfo, force_zip64=force_zip64)
+ok
+test_download_size_limit_enforced_without_content_length (test_updater_security.TestUpdaterSecurity.test_download_size_limit_enforced_without_content_length) ... WARNING:speedview.update.updater:Configured update_url 'https://api.github.com/repos/zikani/speedview/releases/latest' rejected by origin policy; falling back to default.
+ERROR:speedview.update.updater:Download/verification failed: Downloaded bytes exceeded limit (1024 bytes).
+ok
+test_multi_release_caching_and_offline_changelog (test_updater_security.TestUpdaterSecurity.test_multi_release_caching_and_offline_changelog) ... WARNING:speedview.update.updater:Configured update_url 'https://api.github.com/repos/zikani/speedview/releases/latest' rejected by origin policy; falling back to default.
+ok
+test_rejects_http_and_untrusted_origins_and_redirects (test_updater_security.TestUpdaterSecurity.test_rejects_http_and_untrusted_origins_and_redirects) ... ok
+test_rejects_malicious_asset_names (test_updater_security.TestUpdaterSecurity.test_rejects_malicious_asset_names) ... ok
+test_rejects_missing_or_invalid_signature_and_tampered_checksum (test_updater_security.TestUpdaterSecurity.test_rejects_missing_or_invalid_signature_and_tampered_checksum) ... WARNING:speedview.update.updater:Configured update_url 'https://api.github.com/repos/zikani/speedview/releases/latest' rejected by origin policy; falling back to default.
+ok
+test_signed_release_download_cooldown_and_zip_replace (test_updater_security.TestUpdaterSecurity.test_signed_release_download_cooldown_and_zip_replace) ... ok
+test_sv04_adversarial_archive_traversal_variants_and_total_uncompressed_quota (test_updater_security.TestUpdaterSecurity.test_sv04_adversarial_archive_traversal_variants_and_total_uncompressed_quota) ... ok
+test_sv04_key_rotation_rejects_old_key_and_non_ed25519_key (test_updater_security.TestUpdaterSecurity.test_sv04_key_rotation_rejects_old_key_and_non_ed25519_key) ... WARNING:speedview.update.updater:Configured update_url 'https://api.github.com/repos/zikani/speedview/releases/latest' rejected by origin policy; falling back to default.
+ok
+test_sv04_redirect_loop_limit_and_multi_hop_untrusted_rejection (test_updater_security.TestUpdaterSecurity.test_sv04_redirect_loop_limit_and_multi_hop_untrusted_rejection) ... ok
+test_access_denied_process_yields_none (test_windivert_engine.TestConnectionTable.test_access_denied_process_yields_none) ... ok
+test_maps_outbound_and_inbound_flow_to_pid_and_exe (test_windivert_engine.TestConnectionTable.test_maps_outbound_and_inbound_flow_to_pid_and_exe) ... ok
+test_sv02_pid_reuse_within_ttl_invalidates_stale_exe_mapping (test_windivert_engine.TestConnectionTable.test_sv02_pid_reuse_within_ttl_invalidates_stale_exe_mapping)
+SV-02: Reused PID within PID_EXE_TTL_SECONDS must never inherit prior executable's identity. ... ok
+test_sv02_process_exit_access_denied_and_rapid_churn_evict_cache (test_windivert_engine.TestConnectionTable.test_sv02_process_exit_access_denied_and_rapid_churn_evict_cache) ... ok
+test_unmatched_flow_returns_none (test_windivert_engine.TestConnectionTable.test_unmatched_flow_returns_none) ... ok
+test_disabled_policy_not_enforced (test_windivert_engine.TestEngine.test_disabled_policy_not_enforced) ... ok
+test_reload_rules_builds_buckets_and_status (test_windivert_engine.TestEngine.test_reload_rules_builds_buckets_and_status) ... ok
+test_shaped_packet_dropped_then_allowed (test_windivert_engine.TestEngine.test_shaped_packet_dropped_then_allowed) ... ok
+test_sv03_access_denied_pid_attribution_marks_engine_degraded (test_windivert_engine.TestEngine.test_sv03_access_denied_pid_attribution_marks_engine_degraded) ... ok
+test_sv03_conn_enum_failure_and_handler_exception_report_degraded_and_fail_open_stats (test_windivert_engine.TestEngine.test_sv03_conn_enum_failure_and_handler_exception_report_degraded_and_fail_open_stats) ... WARNING:speedview.windivert_engine:net_connections enumeration failed (flows may fail open): net_connections failed
+WARNING:speedview.windivert_engine:Packet handling error (failing open / passing through): packet table boom
+ok
+test_norm_ip (test_windivert_engine.TestHelpers.test_norm_ip) ... ok
+test_protocol_number (test_windivert_engine.TestHelpers.test_protocol_number) ... ok
+test_engine_status_stale_file_returns_none (test_windivert_engine.TestProvider.test_engine_status_stale_file_returns_none) ... ok
+test_ensure_engine_running_launches_and_waits (test_windivert_engine.TestProvider.test_ensure_engine_running_launches_and_waits) ... ok
+test_probe_supported_with_fake_module (test_windivert_engine.TestProvider.test_probe_supported_with_fake_module) ... ok
+test_probe_unsupported_off_windows (test_windivert_engine.TestProvider.test_probe_unsupported_off_windows) ... ok
+test_sv03_service_and_dialog_reflect_degraded_windivert_state (test_windivert_engine.TestProvider.test_sv03_service_and_dialog_reflect_degraded_windivert_state) ... ok
+test_allows_within_rate_and_blocks_burst_over_capacity (test_windivert_engine.TestTokenBucket.test_allows_within_rate_and_blocks_burst_over_capacity) ... ok
+test_refills_over_time (test_windivert_engine.TestTokenBucket.test_refills_over_time) ... ok
+test_live_firewall_com_profile_status_and_rule_lifecycle (test_windows_integration.TestWindowsNativeIntegration.test_live_firewall_com_profile_status_and_rule_lifecycle) ... skipped 'Live Windows COM/WMI integration tests require Windows with SPEEDVIEW_RUN_WIN_INTEGRATION=1.'
+test_live_qos_wmi_persistence_and_sustained_rate_gate (test_windows_integration.TestWindowsNativeIntegration.test_live_qos_wmi_persistence_and_sustained_rate_gate) ... skipped 'Live Windows COM/WMI integration tests require Windows with SPEEDVIEW_RUN_WIN_INTEGRATION=1.'
+
+======================================================================
+FAIL: test_sv07_bootstrap_enforces_timeouts_reports_failures_and_never_touches_pip_conf (test_application_lifecycle.TestApplicationLifecycle.test_sv07_bootstrap_enforces_timeouts_reports_failures_and_never_touches_pip_conf)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/runner/work/speedview/speedview/tests/test_application_lifecycle.py", line 223, in test_sv07_bootstrap_enforces_timeouts_reports_failures_and_never_touches_pip_conf
+    self.assertFalse(os.path.exists("/etc/pip.conf"))
+AssertionError: True is not false
+
+----------------------------------------------------------------------
+Ran 126 tests in 3.235s
+
+FAILED (failures=1, skipped=2)
+Error: Process completed with exit code 1.
