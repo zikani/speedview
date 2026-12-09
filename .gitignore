@@ -43,3 +43,6 @@ Thumbs.db
 # Other files
 *.swp
 *.swo
+.ruff_cache/
+.pytest_cache/
+.venv/

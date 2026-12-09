@@ -409,6 +409,132 @@ class TestUpdaterSecurity(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_sv04_key_rotation_rejects_old_key_and_non_ed25519_key(self):
+        old_priv, _old_pub = _generate_signing_pair()
+        new_priv, new_pub = _generate_signing_pair()
+        payload = self._build_sample_zip({"SpeedView-linux-x64": b"NEW_BIN"})
+        old_manifest, old_sig = _sign_manifest(old_priv, {"SpeedView-linux-x64.zip": payload})
+        new_manifest, new_sig = _sign_manifest(new_priv, {"SpeedView-linux-x64.zip": payload})
+
+        checker = UpdateChecker(
+            allow_insecure_http=True,
+            trusted_hosts=("127.0.0.1",),
+            trusted_public_key_pem=new_pub,
+        )
+        checker.latest_version = "2.0.0"
+        checker.manifest_url = "http://127.0.0.1:9999/SpeedView-checksums.sha256"
+        checker.signature_url = "http://127.0.0.1:9999/SpeedView-checksums.sha256.sig"
+        with tempfile.TemporaryDirectory() as td:
+            pkg = os.path.join(td, "SpeedView-linux-x64.zip")
+            with open(pkg, "wb") as f:
+                f.write(payload)
+            sha = hashlib.sha256(payload).hexdigest()
+
+            # Old key signature must be rejected once pinned key rotated to new_pub
+            with patch.object(checker, "_download_small_trusted_bytes", side_effect=[old_manifest, old_sig]):
+                with self.assertRaises(SignatureVerificationError):
+                    checker._verify_downloaded_artifact(pkg, sha, "SpeedView-linux-x64.zip")
+
+            # New key signature must verify cleanly
+            with patch.object(checker, "_download_small_trusted_bytes", side_effect=[new_manifest, new_sig]):
+                checker._verify_downloaded_artifact(pkg, sha, "SpeedView-linux-x64.zip")
+
+        with self.assertRaises(SignatureVerificationError):
+            _verify_ed25519_signature("-----BEGIN PUBLIC KEY-----\nINVALID\n-----END PUBLIC KEY-----", b"m", new_sig)
+
+    def test_sv04_redirect_loop_limit_and_multi_hop_untrusted_rejection(self):
+        from speedview.update.updater import UpdateSecurityError
+
+        checker = UpdateChecker()
+
+        class _RedirectResp:
+            def __init__(self, status_code, location=None):
+                self.status_code = status_code
+                self.headers = {"Location": location} if location is not None else {}
+
+            def close(self):
+                pass
+
+        # 1. Self-loop redirect A -> B -> A must raise UpdateSecurityError
+        seq_loop = [
+            _RedirectResp(302, "https://objects.githubusercontent.com/hop1.zip"),
+            _RedirectResp(302, "https://github.com/zikani/speedview/releases/download/v1.1/app.zip"),
+        ]
+        with patch("speedview.update.updater.requests.get", side_effect=seq_loop):
+            with self.assertRaises(UpdateSecurityError):
+                checker._safe_get("https://github.com/zikani/speedview/releases/download/v1.1/app.zip")
+
+        # 2. Multi-hop trusted -> trusted -> untrusted rejected cleanly
+        seq_untrusted = [
+            _RedirectResp(302, "https://objects.githubusercontent.com/hop1.zip"),
+            _RedirectResp(307, "https://attacker.evil.example/app.zip"),
+        ]
+        with patch("speedview.update.updater.requests.get", side_effect=seq_untrusted):
+            with self.assertRaises(UntrustedOriginError):
+                checker._safe_get("https://github.com/zikani/speedview/releases/download/v1.1/app.zip")
+
+        # 3. Exceeding max_redirects across distinct trusted hops rejected cleanly
+        seq_many = [
+            _RedirectResp(302, f"https://objects.githubusercontent.com/hop{i}.zip")
+            for i in range(1, 5)
+        ]
+        with patch("speedview.update.updater.requests.get", side_effect=seq_many):
+            with self.assertRaises(UntrustedOriginError):
+                checker._safe_get(
+                    "https://github.com/zikani/speedview/releases/download/v1.1/app.zip",
+                    max_redirects=2,
+                )
+
+    def test_sv04_adversarial_archive_traversal_variants_and_total_uncompressed_quota(self):
+        checker = UpdateChecker()
+        archive_errors = (ArchiveQuotaError, ArchiveFormatError, UnsafeAssetPathError)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = os.path.join(tmpdir, "out")
+            os.makedirs(dest, exist_ok=True)
+
+            bad_entries = [
+                ("dir/../../escape.txt", b"x"),
+                ("dir\\..\\evil.txt", b"x"),
+                ("/etc/passwd", b"x"),
+                ("C:evil.exe", b"x"),
+            ]
+            for idx, (entry_name, content) in enumerate(bad_entries):
+                zpath = os.path.join(tmpdir, f"adv_{idx}.zip")
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr(entry_name, content)
+                with self.assertRaises(archive_errors, msg=f"Should reject {entry_name!r}"):
+                    checker._safe_extract_zip(zpath, dest)
+
+            # Encrypted entry flagged as ArchiveFormatError
+            z_enc = os.path.join(tmpdir, "enc.zip")
+            with zipfile.ZipFile(z_enc, "w") as zf:
+                zf.writestr("secret.bin", b"abc")
+            orig_infolist = zipfile.ZipFile.infolist
+
+            def _enc_infolist(zf_self):
+                infos = orig_infolist(zf_self)
+                for info in infos:
+                    info.flag_bits |= 0x1
+                return infos
+
+            with patch.object(zipfile.ZipFile, "infolist", new=_enc_infolist):
+                with self.assertRaises(ArchiveFormatError):
+                    checker._safe_extract_zip(z_enc, dest)
+
+            # Cumulative uncompressed quota enforcement across small entries
+            z_total = os.path.join(tmpdir, "total.zip")
+            with zipfile.ZipFile(z_total, "w") as zf:
+                for i in range(5):
+                    zf.writestr(f"part_{i}.bin", b"X" * 300)
+            with self.assertRaises(ArchiveQuotaError):
+                checker._safe_extract_zip(
+                    z_total,
+                    dest,
+                    max_entries=20,
+                    max_entry_bytes=500,
+                    max_uncompressed_bytes=1000,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

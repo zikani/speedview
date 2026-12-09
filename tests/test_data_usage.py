@@ -256,6 +256,63 @@ class TestDataUsageTracker(unittest.TestCase):
             dlg.deleteLater()
             tracker.close()
 
+    def test_sv01_equal_sockets_allocation_remains_estimated_and_decoupled_from_enforcement(self):
+        """SV-01: Equal socket counts allocate equally regardless of true byte volume, stay labelled Estimated, and never drive enforcement."""
+        import inspect
+        import speedview.services.bandwidth_limit_service as bw_mod
+        import speedview.platform.windows.windivert_engine as wd_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tracker = DataUsageTracker(db_path=os.path.join(tmpdir, "usage.db"))
+            # Two apps each hold 1 active non-loopback socket even if one app transfers 99% of bytes
+            conns = [
+                SimpleNamespace(pid=11, status="ESTABLISHED", laddr=SimpleNamespace(ip="192.168.1.5"), raddr=SimpleNamespace(ip="1.1.1.1")),
+                SimpleNamespace(pid=22, status="ESTABLISHED", laddr=SimpleNamespace(ip="192.168.1.5"), raddr=SimpleNamespace(ip="8.8.8.8")),
+            ]
+
+            def _proc_factory(pid):
+                if pid == 11:
+                    return SimpleNamespace(name=lambda: "heavy_downloader", exe=lambda: "C:\\Apps\\heavy.exe")
+                return SimpleNamespace(name=lambda: "idle_socket_app", exe=lambda: "C:\\Apps\\idle.exe")
+
+            with patch("speedview.models.data_usage.psutil.net_connections", return_value=conns), \
+                 patch("speedview.models.data_usage.psutil.Process", side_effect=_proc_factory):
+                tracker.record_traffic(10_000, 2_000)
+
+            daily_total, daily_rows = tracker.get_daily_usage()
+            self.assertEqual(daily_total, 12_000)
+            by_app = {r["app"]: r for r in daily_rows}
+            # 1:1 socket weight -> 50/50 split despite differing real byte rates
+            self.assertEqual(by_app["heavy_downloader"]["bytes"], 6000)
+            self.assertEqual(by_app["idle_socket_app"]["bytes"], 6000)
+            for row in daily_rows:
+                self.assertTrue(row["estimated"])
+                self.assertEqual(row["attribution_method"], "estimated_socket_count")
+
+            svg = update_data_usage_svg(
+                DATA_USAGE_SVG_TEMPLATE,
+                format_bytes(daily_total),
+                format_bytes(daily_total),
+                daily_rows,
+                mode="daily",
+            )
+            self.assertIn("Estimated", svg)
+            self.assertNotIn("Actual per-process bytes", svg)
+
+            # Assert enforcement modules never import or consume estimated DataUsageTracker metrics
+            bw_src = inspect.getsource(bw_mod)
+            wd_src = inspect.getsource(wd_mod)
+            self.assertNotIn("DataUsageTracker", bw_src)
+            self.assertNotIn("estimated_socket_count", bw_src)
+            self.assertNotIn("DataUsageTracker", wd_src)
+
+            dlg = DataUsageDialog(tracker=tracker, auto_sync=False)
+            self.assertIn("estimated", dlg.disclaimer_label.text().lower())
+            self.assertIn("est. usage", dlg.selected_usage_label.text().lower())
+            dlg.close()
+            dlg.deleteLater()
+            tracker.close()
+
 
 if __name__ == "__main__":
     unittest.main()

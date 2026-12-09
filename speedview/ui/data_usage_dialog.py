@@ -114,7 +114,12 @@ def _policy_badge_style(state: BandwidthPolicyState) -> str:
             "background-color: #0D3B32; color: #2EE6A6; border: 1px solid #1D6E5C; "
             "border-radius: 5px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
         )
-    if state in (BandwidthPolicyState.FAILED, BandwidthPolicyState.MISSING, BandwidthPolicyState.UNSUPPORTED):
+    if state in (
+        BandwidthPolicyState.DEGRADED,
+        BandwidthPolicyState.FAILED,
+        BandwidthPolicyState.MISSING,
+        BandwidthPolicyState.UNSUPPORTED,
+    ):
         return (
             "background-color: #3B2B10; color: #FBBF24; border: 1px solid #7C5A1B; "
             "border-radius: 5px; padding: 1px 7px; font-size: 10px; font-weight: 700;"
@@ -394,8 +399,8 @@ class DataUsageDialog(QWidget):
         self.direction_badge.setText(f"{label} Only" if label == BANDWIDTH_DIRECTION_LABEL else label)
         if getattr(self._capability, "inbound_supported", False):
             self.disclaimer_label.setText(
-                "Estimated usage above is separate from OS throttling. Limits are enforced by the "
-                "elevated WinDivert shaping engine in both directions."
+                "Estimated usage above is separate from throttling. Limits use the elevated "
+                "WinDivert engine in both directions (unattributed flows fail open)."
             )
         else:
             self.disclaimer_label.setText(
@@ -412,8 +417,12 @@ class DataUsageDialog(QWidget):
         self._policies_by_key = {canonical_identity_key(p.executable_path): p for p in (policies or [])}
         self._discovered_apps = list(discovered or [])
         self._rebuild_selectable_apps()
+        degraded = [p for p in self._policies_by_key.values() if p.state == BandwidthPolicyState.DEGRADED]
         if error_msg:
             self._set_busy(False, f"Capability check error: {error_msg}", is_error=True)
+        elif degraded:
+            reason = degraded[0].last_error or "Engine attribution incomplete; unattributed flows fail open."
+            self._set_busy(False, f"Degraded enforcement: {reason}", is_error=True)
         else:
             self._set_busy(False, self._capability.reason, is_error=False)
         self._update_selected_app_details()
@@ -698,11 +707,19 @@ class DataUsageDialog(QWidget):
             self._policies_by_key[key] = policy
             self._rebuild_selectable_apps()
             rate_txt = format_bandwidth_limit(policy.limit_kbps, policy.limit_value, policy.limit_unit)
-            self._set_busy(
-                False,
-                f"Active {self._direction_label()} limit verified for {policy.display_name}: {rate_txt}.",
-                is_error=False,
-            )
+            if policy.state == BandwidthPolicyState.DEGRADED:
+                self._set_busy(
+                    False,
+                    f"Degraded {self._direction_label()} limit for {policy.display_name} ({rate_txt}): "
+                    f"{policy.last_error or 'unattributed flows fail open.'}",
+                    is_error=True,
+                )
+            else:
+                self._set_busy(
+                    False,
+                    f"Active {self._direction_label()} limit verified for {policy.display_name}: {rate_txt}.",
+                    is_error=False,
+                )
         elif action == "remove":
             self._policies_by_key.pop(key, None)
             self._rebuild_selectable_apps()

@@ -106,12 +106,121 @@ class TestApplicationLifecycle(unittest.TestCase):
 
     def test_frozen_binary_never_starts_dev_vnc_server(self):
         with patch.object(sys, "frozen", True, create=True), \
-             patch.dict(os.environ, {"PORT": "3000"}, clear=False):
+             patch.dict(os.environ, {"PORT": "3000"}, clear=True):
             self.assertFalse(app_main._is_dev_preview_enabled())
             self.assertFalse(app_main._start_virtual_display_server(3000))
 
-        with patch.dict(os.environ, {"PORT": "3000", "SPEEDVIEW_DISABLE_DEV_VNC": "1"}, clear=False):
+        with patch.dict(os.environ, {"PORT": "3000", "SPEEDVIEW_DISABLE_DEV_VNC": "1"}, clear=True):
             self.assertFalse(app_main._is_dev_preview_enabled())
+
+    def test_dev_preview_enabled_in_unfrozen_dev_with_port_and_cleanup(self):
+        with patch.dict(os.environ, {"PORT": "3000"}, clear=True):
+            self.assertTrue(app_main._is_dev_preview_enabled())
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(app_main._is_dev_preview_enabled())
+
+        fake_proc = MagicMock()
+        fake_proc.poll.side_effect = [None, None, 0]
+        temp_web_dir = tempfile.mkdtemp(prefix="sv_novnc_test_")
+        app_main._DISPLAY_PROCS.append(fake_proc)
+        app_main._TEMP_PREVIEW_DIRS.append(temp_web_dir)
+        app_main._cleanup_display_procs()
+        fake_proc.terminate.assert_called_once()
+        self.assertFalse(os.path.exists(temp_web_dir))
+        self.assertEqual(app_main._DISPLAY_PROCS, [])
+        self.assertEqual(app_main._TEMP_PREVIEW_DIRS, [])
+
+    def test_sv06_dependency_probe_handles_missing_pyqt5_and_missing_qtsvg_without_raising(self):
+        # 1. Missing parent PyQt5 must not raise ModuleNotFoundError when probing PyQt5.QtSvg
+        def missing_parent(name):
+            if name == "PyQt5.QtSvg":
+                raise ModuleNotFoundError("No module named 'PyQt5'")
+            if name == "PyQt5":
+                return None
+            return object()
+
+        ok, missing_mods, _missing_bins = app_main.probe_dev_preview_dependencies(
+            find_spec_fn=missing_parent,
+            which_fn=lambda _c: "/usr/bin/fake",
+            isdir_fn=lambda _p: True,
+        )
+        self.assertFalse(ok)
+        self.assertIn("PyQt5", missing_mods)
+        self.assertIn("PyQt5.QtSvg", missing_mods)
+
+        # 2. Present PyQt5 with missing PyQt5.QtSvg
+        def missing_sub(name):
+            if name == "PyQt5.QtSvg":
+                return None
+            return object()
+
+        ok2, missing_mods2, _ = app_main.probe_dev_preview_dependencies(
+            find_spec_fn=missing_sub,
+            which_fn=lambda _c: "/usr/bin/fake",
+            isdir_fn=lambda _p: True,
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(missing_mods2, ["PyQt5.QtSvg"])
+
+    def test_sv07_bootstrap_enforces_timeouts_reports_failures_and_never_touches_pip_conf(self):
+        env_base = {
+            "PORT": "3000",
+            "PATH": os.environ.get("PATH", ""),
+        }
+        # 1. Explicit opt-out via SPEEDVIEW_ALLOW_DEV_BOOTSTRAP=0 skips subprocess installs -> degraded state
+        with patch.dict(os.environ, dict(env_base, SPEEDVIEW_ALLOW_DEV_BOOTSTRAP="0"), clear=True), \
+             patch("main.platform.system", return_value="Linux"):
+            mock_run = MagicMock()
+            res = app_main._ensure_dev_preview_dependencies(
+                3000,
+                run_fn=mock_run,
+                probe_fn=lambda: (False, ["PyQt5"], []),
+            )
+            mock_run.assert_not_called()
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["degraded"])
+
+        # 2. Dev bootstrap passes timeouts & check=True, handles TimeoutExpired and CalledProcessError,
+        # and never creates/writes /etc/pip.conf
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, env_base, clear=True), \
+                 patch("main.platform.system", return_value="Linux"), \
+                 patch.object(os, "geteuid", create=True, return_value=0), \
+                 patch("main.shutil.which", return_value="/usr/bin/apt-get"), \
+                 patch("main._is_port_open", return_value=True), \
+                 patch("builtins.open", wraps=open) as open_spy:
+                def timeout_run(cmd, **kwargs):
+                    self.assertIn("timeout", kwargs)
+                    self.assertTrue(kwargs.get("check"))
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+
+                res_to = app_main._ensure_dev_preview_dependencies(
+                    3000,
+                    run_fn=timeout_run,
+                    probe_fn=lambda: (False, ["PyQt5"], []),
+                    venv_dir=os.path.join(td, ".venv"),
+                    command_timeout=15,
+                )
+                self.assertFalse(res_to["ok"])
+                self.assertTrue(res_to["degraded"])
+
+                def fail_run(cmd, **kwargs):
+                    self.assertTrue(kwargs.get("check"))
+                    raise subprocess.CalledProcessError(returncode=100, cmd=cmd)
+
+                res_err = app_main._ensure_dev_preview_dependencies(
+                    3000,
+                    run_fn=fail_run,
+                    probe_fn=lambda: (False, ["PyQt5"], []),
+                    venv_dir=os.path.join(td, ".venv"),
+                )
+                self.assertFalse(res_err["ok"])
+                self.assertTrue(res_err["degraded"])
+
+                for call_args in open_spy.call_args_list:
+                    self.assertNotIn("/etc/pip.conf", str(call_args.args[0]))
+                self.assertFalse(os.path.exists("/etc/pip.conf"))
 
 
 if __name__ == "__main__":

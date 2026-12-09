@@ -177,6 +177,96 @@ class TestUpdaterInstallation(unittest.TestCase):
             self.assertEqual(checker.last_helper_process.returncode, 0)
             self.assertTrue(os.path.isfile(os.path.join(target_dir, "main.py")))
 
+    def test_sv04_double_failure_during_swap_and_rollback_preserves_diagnostics_and_staging(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            src_dir = os.path.join(workdir, "src_pkg")
+            os.makedirs(os.path.join(src_dir, "_internal"), exist_ok=True)
+            with open(os.path.join(src_dir, "SpeedView"), "wb") as f:
+                f.write(b"V2_NEW")
+            with open(os.path.join(src_dir, "_internal", "dep.dll"), "wb") as f:
+                f.write(b"DLL2")
+
+            target_dir = os.path.join(workdir, "target_pkg")
+            os.makedirs(os.path.join(target_dir, "_internal"), exist_ok=True)
+            with open(os.path.join(target_dir, "SpeedView"), "wb") as f:
+                f.write(b"V1_WORKING")
+            with open(os.path.join(target_dir, "_internal", "dep.dll"), "wb") as f:
+                f.write(b"DLL1")
+
+            checker = UpdateChecker()
+            diag_log = os.path.join(workdir, "updater.log")
+            helper = os.path.join(workdir, "helper.py")
+            checker._create_python_updater_script(
+                payload_path=src_dir,
+                staged_root=src_dir,
+                target_path=target_dir,
+                pid=0,
+                restart=False,
+                diagnostic_log=diag_log,
+                helper_path=helper,
+            )
+
+            # Force move to fail ONLY on restoring backup after backup succeeded (double failure)
+            wrapper = (
+                "import shutil, runpy\n"
+                "orig_move = shutil.move\n"
+                "calls = {'n': 0}\n"
+                "def _flaky_move(src, dst, *a, **kw):\n"
+                "    calls['n'] += 1\n"
+                "    if calls['n'] >= 2:\n"
+                "        raise PermissionError('simulated swap + rollback move failure')\n"
+                "    return orig_move(src, dst, *a, **kw)\n"
+                "shutil.move = _flaky_move\n"
+                f"runpy.run_path({helper!r}, run_name='__main__')\n"
+            )
+            proc = subprocess.run([sys.executable, "-c", wrapper], capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(proc.returncode, 0)
+            # Staging must NOT be deleted on failure so recovery artifacts remain intact
+            self.assertTrue(os.path.exists(src_dir))
+            self.assertTrue(os.path.isfile(diag_log))
+            with open(diag_log, "r", encoding="utf-8") as df:
+                log_text = df.read()
+            self.assertIn("rolling back", log_text.lower())
+
+    def test_sv04_wait_pid_race_proceeds_once_target_process_exits_before_deadline(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            src_dir = os.path.join(workdir, "src_pkg")
+            os.makedirs(src_dir, exist_ok=True)
+            with open(os.path.join(src_dir, "SpeedView"), "wb") as f:
+                f.write(b"V2_AFTER_EXIT")
+
+            target_dir = os.path.join(workdir, "target_pkg")
+            os.makedirs(target_dir, exist_ok=True)
+            with open(os.path.join(target_dir, "SpeedView"), "wb") as f:
+                f.write(b"V1_BEFORE_EXIT")
+
+            short_lived = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.35)"])
+            try:
+                checker = UpdateChecker()
+                diag_log = os.path.join(workdir, "updater.log")
+                helper = os.path.join(workdir, "helper.py")
+                checker._create_python_updater_script(
+                    payload_path=src_dir,
+                    staged_root=src_dir,
+                    target_path=target_dir,
+                    pid=short_lived.pid,
+                    restart=False,
+                    wait_timeout=5.0,
+                    diagnostic_log=diag_log,
+                    helper_path=helper,
+                )
+                # Poll helper alongside short_lived so zombie gets reaped cleanly
+                helper_proc = subprocess.Popen([sys.executable, helper])
+                short_lived.wait(timeout=3)
+                helper_proc.wait(timeout=8)
+                self.assertEqual(helper_proc.returncode, 0)
+                with open(os.path.join(target_dir, "SpeedView"), "rb") as f:
+                    self.assertEqual(f.read(), b"V2_AFTER_EXIT")
+            finally:
+                if short_lived.poll() is None:
+                    short_lived.kill()
+                    short_lived.wait(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

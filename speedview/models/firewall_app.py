@@ -19,6 +19,7 @@ class BandwidthPolicyState(str, Enum):
     NONE = "No limit"
     CONFIGURED = "Configured (not applied)"
     ACTIVE = "Active"
+    DEGRADED = "Degraded"
     MISSING = "Missing from OS"
     FAILED = "Failed"
     UNSUPPORTED = "Unsupported"

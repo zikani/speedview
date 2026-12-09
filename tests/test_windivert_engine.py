@@ -148,13 +148,98 @@ class TestConnectionTable(unittest.TestCase):
             process_factory_fn=fake_process,
             monotonic_fn=lambda: 5.0,
         )
-        self.assertIsNone(
-            table.exe_key_for_flow(PROTOCOL_TCP, "10.0.0.1", 1000, "10.0.0.2", 80, now=5.0)
+        exe_key, reason = table.resolve_flow(PROTOCOL_TCP, "10.0.0.1", 1000, "10.0.0.2", 80, now=5.0)
+        self.assertIsNone(exe_key)
+        self.assertEqual(reason, "pid_lookup_failed")
+        self.assertGreaterEqual(table.pid_lookup_errors, 1)
+
+    def test_sv02_pid_reuse_within_ttl_invalidates_stale_exe_mapping(self):
+        """SV-02: Reused PID within PID_EXE_TTL_SECONDS must never inherit prior executable's identity."""
+        throttled_exe = "C:\\Apps\\throttled.exe"
+        unthrottled_exe = "C:\\Apps\\browser.exe"
+        proc_state = {
+            4242: {"create_time": 100.0, "exe": throttled_exe},
+        }
+        conns = [self._conn(4242, ("192.168.1.10", 51000), ("1.1.1.1", 443))]
+
+        def fake_process(pid):
+            info = proc_state.get(pid)
+            if info is None:
+                raise ProcessLookupError(pid)
+            return SimpleNamespace(
+                exe=lambda: info["exe"],
+                create_time=lambda: info["create_time"],
+            )
+
+        now_clock = {"t": 1000.0}
+        table = _ConnectionTable(
+            net_connections_fn=lambda kind="inet": conns,
+            process_factory_fn=fake_process,
+            monotonic_fn=lambda: now_clock["t"],
         )
+
+        first_key = table.exe_key_for_flow(
+            PROTOCOL_TCP, "192.168.1.10", 51000, "1.1.1.1", 443, now=now_clock["t"]
+        )
+        self.assertEqual(first_key, canonical_identity_key(throttled_exe))
+
+        # OS terminates PID 4242 and immediately reuses PID 4242 for a DIFFERENT executable
+        # within 2 seconds (well inside PID_EXE_TTL_SECONDS = 300s).
+        now_clock["t"] = 1002.0
+        proc_state[4242] = {"create_time": 200.5, "exe": unthrottled_exe}
+
+        second_key = table.exe_key_for_flow(
+            PROTOCOL_TCP, "192.168.1.10", 51000, "1.1.1.1", 443, now=now_clock["t"]
+        )
+        self.assertEqual(second_key, canonical_identity_key(unthrottled_exe))
+        self.assertNotEqual(second_key, first_key)
+
+    def test_sv02_process_exit_access_denied_and_rapid_churn_evict_cache(self):
+        conns = [self._conn(777, ("192.168.1.10", 60000), ("8.8.8.8", 443))]
+        state = {"mode": "alive", "exe": "C:\\Apps\\one.exe", "ct": 50.0}
+
+        def fake_process(pid):
+            if pid != 777:
+                raise ProcessLookupError(pid)
+            if state["mode"] == "exited":
+                raise ProcessLookupError("process exited")
+            if state["mode"] == "denied":
+                raise PermissionError("access denied")
+            return SimpleNamespace(exe=lambda: state["exe"], create_time=lambda: state["ct"])
+
+        table = _ConnectionTable(
+            net_connections_fn=lambda kind="inet": conns,
+            process_factory_fn=fake_process,
+            monotonic_fn=lambda: 100.0,
+        )
+        self.assertEqual(
+            table.exe_key_for_flow(PROTOCOL_TCP, "192.168.1.10", 60000, "8.8.8.8", 443, now=100.0),
+            canonical_identity_key("C:\\Apps\\one.exe"),
+        )
+        self.assertIn(777, table._pid_exe)
+
+        # Process exits -> cached entry must be evicted and flow yields None
+        state["mode"] = "exited"
+        self.assertIsNone(
+            table.exe_key_for_flow(PROTOCOL_TCP, "192.168.1.10", 60000, "8.8.8.8", 443, now=100.1)
+        )
+        self.assertNotIn(777, table._pid_exe)
+
+        # Process comes back on same PID with new create_time during churn, then becomes access-denied
+        state.update({"mode": "alive", "exe": "C:\\Apps\\two.exe", "ct": 99.0})
+        self.assertEqual(
+            table.exe_key_for_flow(PROTOCOL_TCP, "192.168.1.10", 60000, "8.8.8.8", 443, now=100.2),
+            canonical_identity_key("C:\\Apps\\two.exe"),
+        )
+        state["mode"] = "denied"
+        self.assertIsNone(
+            table.exe_key_for_flow(PROTOCOL_TCP, "192.168.1.10", 60000, "8.8.8.8", 443, now=100.3)
+        )
+        self.assertNotIn(777, table._pid_exe)
 
 
 class TestEngine(unittest.TestCase):
-    def _engine(self, policies, tmpdir):
+    def _engine(self, policies, tmpdir, conn_table=None):
         store = _FakeStore(policies)
         divert = _FakeDivert()
         exe = "C:\\Apps\\demo.exe"
@@ -167,11 +252,15 @@ class TestEngine(unittest.TestCase):
                 raddr=("93.184.216.34", 443),
             )
         ]
-        conn_table = _ConnectionTable(
-            net_connections_fn=lambda kind="inet": conns,
-            process_factory_fn=lambda pid: SimpleNamespace(exe=lambda: exe),
-            monotonic_fn=lambda: 50.0,
-        )
+        if conn_table is None:
+            conn_table = _ConnectionTable(
+                net_connections_fn=lambda kind="inet": conns,
+                process_factory_fn=lambda pid: SimpleNamespace(
+                    exe=lambda: exe,
+                    create_time=lambda: 1234.0,
+                ),
+                monotonic_fn=lambda: 50.0,
+            )
         engine = WindivertEngine(
             store=store,
             status_path=os.path.join(tmpdir, "status.json"),
@@ -200,6 +289,7 @@ class TestEngine(unittest.TestCase):
             with open(engine.status_path, "r", encoding="utf-8") as f:
                 status = json.load(f)
             self.assertEqual(status["status"], "running")
+            self.assertFalse(status["degraded"])
             self.assertEqual(len(status["rules"]), 1)
             self.assertEqual(status["rules"][0]["key"], canonical_identity_key(pol.executable_path))
 
@@ -218,13 +308,89 @@ class TestEngine(unittest.TestCase):
             self.assertEqual(len(divert.sent), 0)
             self.assertEqual(engine._stats["packets_dropped"], 1)
 
-            # Unrelated packet passes through
+            # Unrelated packet with unknown flow passes through and increments bypass counter
             other = _make_packet(outbound=True)
             other.dst_port = 12345
-            # still matches same conn map? port differs -> no conn -> passthrough
             allowed2 = engine._handle_packet(other, 50.0)
             self.assertTrue(allowed2)
             self.assertEqual(len(divert.sent), 1)
+            self.assertEqual(engine._stats["packets_bypassed_unknown"], 1)
+
+    def test_sv03_conn_enum_failure_and_handler_exception_report_degraded_and_fail_open_stats(self):
+        with tempfile.TemporaryDirectory() as td:
+            pol = _make_policy(kbps=8)
+
+            def broken_conns(kind="inet"):
+                raise OSError("net_connections failed")
+
+            conn_table = _ConnectionTable(
+                net_connections_fn=broken_conns,
+                process_factory_fn=lambda pid: SimpleNamespace(exe=lambda: pol.executable_path, create_time=lambda: 1.0),
+                monotonic_fn=lambda: 50.0,
+            )
+            engine, divert = self._engine(
+                {canonical_identity_key(pol.executable_path): pol},
+                td,
+                conn_table=conn_table,
+            )
+            engine._reload_rules(50.0)
+
+            pkt = _make_packet(outbound=True, size=100)
+            self.assertTrue(engine._handle_packet(pkt, 50.0))
+            self.assertEqual(engine._stats["packets_bypassed_unknown"], 1)
+            self.assertEqual(engine._stats["conn_enum_errors"], 1)
+            self.assertTrue(engine.is_degraded())
+
+            # Trigger packet-handler exception to verify fail-open error counter & degraded payload
+            def explode_resolve(*args, **kwargs):
+                raise RuntimeError("packet table boom")
+
+            conn_table.resolve_flow = explode_resolve
+            self.assertTrue(engine._handle_packet(pkt, 50.0))
+            self.assertEqual(engine._stats["packets_bypassed_error"], 1)
+
+            engine._write_status("running")
+            with open(engine.status_path, "r", encoding="utf-8") as f:
+                status = json.load(f)
+            self.assertEqual(status["status"], "degraded")
+            self.assertTrue(status["degraded"])
+            self.assertEqual(status["fail_open_policy"], "passthrough")
+            self.assertGreaterEqual(status["stats"]["packets_bypassed_unknown"], 1)
+            self.assertEqual(status["stats"]["packets_bypassed_error"], 1)
+
+    def test_sv03_access_denied_pid_attribution_marks_engine_degraded(self):
+        with tempfile.TemporaryDirectory() as td:
+            pol = _make_policy(kbps=8)
+            conns = [
+                SimpleNamespace(
+                    pid=44,
+                    type=socket.SOCK_STREAM,
+                    status="ESTABLISHED",
+                    laddr=("192.168.1.10", 50000),
+                    raddr=("93.184.216.34", 443),
+                )
+            ]
+
+            def denied_proc(pid):
+                raise PermissionError("Access is denied")
+
+            conn_table = _ConnectionTable(
+                net_connections_fn=lambda kind="inet": conns,
+                process_factory_fn=denied_proc,
+                monotonic_fn=lambda: 50.0,
+            )
+            engine, _divert = self._engine(
+                {canonical_identity_key(pol.executable_path): pol},
+                td,
+                conn_table=conn_table,
+            )
+            engine._reload_rules(50.0)
+            pkt = _make_packet(outbound=True, size=200)
+            self.assertTrue(engine._handle_packet(pkt, 50.0))
+            self.assertEqual(engine._stats["pid_lookup_errors"], 1)
+            self.assertEqual(engine._stats["packets_bypassed_unknown"], 1)
+            self.assertTrue(engine.is_degraded())
+            self.assertEqual(engine._effective_runtime_status(), "degraded")
 
     def test_disabled_policy_not_enforced(self):
         with tempfile.TemporaryDirectory() as td:
@@ -310,6 +476,76 @@ class TestProvider(unittest.TestCase):
             self.assertEqual(status["status"], "running")
             self.assertEqual(len(launched), 1)
             self.assertIn("--windivert-engine", launched[0])
+
+    def test_sv03_service_and_dialog_reflect_degraded_windivert_state(self):
+        from PyQt5.QtWidgets import QApplication
+        from speedview.models.bandwidth_policy import BandwidthPolicyStore
+        from speedview.models.data_usage import DataUsageTracker
+        from speedview.models.firewall_app import ApplicationIdentity, BandwidthPolicyState
+        from speedview.services.bandwidth_limit_service import BandwidthLimitService
+        from speedview.ui.data_usage_dialog import DataUsageDialog
+
+        app_instance = QApplication.instance() or QApplication(sys.argv)
+        exe = "C:\\Apps\\demo.exe"
+        key = canonical_identity_key(exe)
+        with tempfile.TemporaryDirectory() as td:
+            store_file = os.path.join(td, "bw.json")
+            status_path = os.path.join(td, "status.json")
+            with open(status_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "pid": os.getpid(),
+                        "updated_at": 5000.0,
+                        "status": "degraded",
+                        "degraded": True,
+                        "degraded_reason": "Connection enumeration failed; unattributed flows fail open.",
+                        "rules": [
+                            {
+                                "key": key,
+                                "executable_path": exe,
+                                "display_name": "demo",
+                                "enabled": True,
+                                "bytes_per_second": 250000,
+                            }
+                        ],
+                    },
+                    f,
+                )
+
+            prov = WindowsWindivertProvider(
+                platform_name="Windows",
+                is_admin_fn=lambda: True,
+                module_probe_fn=lambda: (True, ""),
+                status_path=status_path,
+                wall_time_fn=lambda: 5000.0,
+            )
+            svc = BandwidthLimitService(
+                store=BandwidthPolicyStore(store_file=store_file),
+                platform_name="Windows",
+                path_exists_fn=lambda p: p == exe,
+                windivert_provider=prov,
+            )
+            applied = svc.apply_limit(exe, "demo", 2, "Mbps")
+            self.assertEqual(applied.state, BandwidthPolicyState.DEGRADED)
+            self.assertIn("fail open", applied.last_error.lower())
+
+            reconciled = svc.reconcile_policies()
+            self.assertEqual(reconciled[0].state, BandwidthPolicyState.DEGRADED)
+
+            class _StubFw:
+                def discover_installed_apps(self):
+                    return [ApplicationIdentity(display_name="demo", executable_path=exe, discovery_source="active")]
+
+            tracker = DataUsageTracker(db_path=os.path.join(td, "usage.db"))
+            dlg = DataUsageDialog(tracker=tracker, bandwidth_service=svc, firewall_service=_StubFw(), auto_sync=False)
+            dlg._on_sync_completed(svc.probe_capabilities(), reconciled, _StubFw().discover_installed_apps(), "")
+            dlg.select_app_by_name("demo")
+            self.assertEqual(dlg.policy_status_badge.text(), BandwidthPolicyState.DEGRADED.value)
+            self.assertIn("degraded", dlg.operation_result_label.text().lower())
+            dlg.close()
+            dlg.deleteLater()
+            app_instance.processEvents()
+            tracker.close()
 
 
 class TestHelpers(unittest.TestCase):

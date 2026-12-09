@@ -86,7 +86,8 @@ class _ConnectionTable:
     """Maps (proto, local ip/port, remote ip/port) -> canonical exe identity key.
 
     Backed by psutil.net_connections(kind='inet'), rebuilt at most every
-    CONN_MAP_TTL_SECONDS. Process->exe resolution is cached per PID.
+    CONN_MAP_TTL_SECONDS. Process->exe resolution binds PID to process
+    creation time/instance identity and revalidates before reusing cached entries.
     """
 
     def __init__(
@@ -99,8 +100,14 @@ class _ConnectionTable:
         self._process_factory_fn = process_factory_fn or psutil.Process
         self._monotonic = monotonic_fn
         self._map: Dict[Tuple[int, str, int, str, int], int] = {}
-        self._pid_exe: Dict[int, Tuple[Optional[str], float]] = {}
+        # pid -> (exe_key, create_time, canon_path, cached_at)
+        self._pid_exe: Dict[int, Tuple[str, Optional[float], str, float]] = {}
         self._built_at = 0.0
+        self.conn_enum_errors = 0
+        self.pid_lookup_errors = 0
+        self.last_enum_error: Optional[str] = None
+        self.last_lookup_error: Optional[str] = None
+        self._last_rebuild_ok = True
 
     @staticmethod
     def _proto_number(conn_type: Any) -> Optional[int]:
@@ -118,9 +125,16 @@ class _ConnectionTable:
     def _rebuild(self, now: float) -> None:
         new_map: Dict[Tuple[int, str, int, str, int], int] = {}
         try:
-            conns = self._net_connections_fn(kind="inet") or []
+            conns = self._net_connections_fn(kind="inet")
+            if conns is None:
+                conns = []
+            self._last_rebuild_ok = True
+            self.last_enum_error = None
         except Exception as exc:
-            logger.debug("net_connections enumeration failed: %s", exc)
+            self.conn_enum_errors += 1
+            self._last_rebuild_ok = False
+            self.last_enum_error = str(exc)
+            logger.warning("net_connections enumeration failed (flows may fail open): %s", exc)
             conns = []
 
         for conn in conns:
@@ -150,25 +164,98 @@ class _ConnectionTable:
 
         active_pids = set(new_map.values())
         for pid in list(self._pid_exe.keys()):
-            if pid not in active_pids and now - self._pid_exe[pid][1] > PID_EXE_TTL_SECONDS:
-                del self._pid_exe[pid]
+            if pid not in active_pids:
+                # Never retain PID mappings past active socket lifetime + short check,
+                # and proactively prune absent PIDs whose TTL expired.
+                if now - self._pid_exe[pid][3] > PID_EXE_TTL_SECONDS:
+                    del self._pid_exe[pid]
 
-    def _exe_key_for_pid(self, pid: int, now: float) -> Optional[str]:
+    @staticmethod
+    def _read_create_time(proc: Any) -> Tuple[bool, Optional[float]]:
+        """Return (has_create_time, float_timestamp) for process-instance binding."""
+        ct_attr = getattr(proc, "create_time", None)
+        if not callable(ct_attr):
+            return False, None
+        raw_ct = ct_attr()
+        if raw_ct is None:
+            return False, None
+        return True, float(raw_ct)
+
+    def _exe_key_for_pid(self, pid: int, now: float) -> Tuple[Optional[str], str]:
         cached = self._pid_exe.get(pid)
-        if cached is not None and now - cached[1] < PID_EXE_TTL_SECONDS:
-            return cached[0]
-
-        exe_key = None
         try:
-            exe_path = self._process_factory_fn(pid).exe()
-            canon = canonicalize_executable_path(exe_path)
-            if canon:
-                exe_key = canonical_identity_key(canon)
-        except Exception:
-            exe_key = None
+            proc = self._process_factory_fn(pid)
+        except Exception as exc:
+            self._pid_exe.pop(pid, None)
+            self.pid_lookup_errors += 1
+            self.last_lookup_error = str(exc)
+            return None, "pid_lookup_failed"
 
-        self._pid_exe[pid] = (exe_key, now)
-        return exe_key
+        try:
+            has_ct, live_ct = self._read_create_time(proc)
+        except Exception as exc:
+            self._pid_exe.pop(pid, None)
+            self.pid_lookup_errors += 1
+            self.last_lookup_error = str(exc)
+            return None, "pid_lookup_failed"
+
+        if cached is not None and now - cached[3] < PID_EXE_TTL_SECONDS:
+            cached_key, cached_ct, cached_canon, _ts = cached
+            if has_ct and cached_ct is not None and abs(live_ct - cached_ct) <= 1e-6:
+                return cached_key, "matched"
+            # PID reused (different create_time) or process lacks instance identity -> invalidate
+            self._pid_exe.pop(pid, None)
+
+        try:
+            exe_path = proc.exe()
+            canon = canonicalize_executable_path(exe_path)
+            if not canon:
+                self._pid_exe.pop(pid, None)
+                self.pid_lookup_errors += 1
+                self.last_lookup_error = f"Unresolvable executable path for PID {pid}"
+                return None, "pid_lookup_failed"
+            exe_key = canonical_identity_key(canon)
+        except Exception as exc:
+            self._pid_exe.pop(pid, None)
+            self.pid_lookup_errors += 1
+            self.last_lookup_error = str(exc)
+            return None, "pid_lookup_failed"
+
+        if has_ct and live_ct is not None:
+            self._pid_exe[pid] = (exe_key, live_ct, canon, now)
+        else:
+            # Do not trust long-lived cache without process creation-time identity
+            self._pid_exe.pop(pid, None)
+        return exe_key, "matched"
+
+    def resolve_flow(
+        self,
+        proto: int,
+        local_ip: Any,
+        local_port: Any,
+        remote_ip: Any,
+        remote_port: Any,
+        now: Optional[float] = None,
+    ) -> Tuple[Optional[str], str]:
+        """Return (canonical_exe_key_or_None, resolution_reason)."""
+        now = self._monotonic() if now is None else now
+        if now - self._built_at > CONN_MAP_TTL_SECONDS:
+            self._rebuild(now)
+
+        try:
+            lip = _norm_ip(local_ip)
+            rip = _norm_ip(remote_ip)
+            lport = int(local_port)
+            rport = int(remote_port)
+        except (TypeError, ValueError):
+            return None, "non_inet_or_invalid"
+        if not lip or not rip or not lport or not rport:
+            return None, "non_inet_or_invalid"
+
+        pid = self._map.get((proto, lip, lport, rip, rport))
+        if pid is None:
+            return None, "unknown_flow"
+        return self._exe_key_for_pid(pid, now)
 
     def exe_key_for_flow(
         self,
@@ -180,24 +267,10 @@ class _ConnectionTable:
         now: Optional[float] = None,
     ) -> Optional[str]:
         """Return the canonical exe identity key owning this flow, or None."""
-        now = self._monotonic() if now is None else now
-        if now - self._built_at > CONN_MAP_TTL_SECONDS:
-            self._rebuild(now)
-
-        try:
-            lip = _norm_ip(local_ip)
-            rip = _norm_ip(remote_ip)
-            lport = int(local_port)
-            rport = int(remote_port)
-        except (TypeError, ValueError):
-            return None
-        if not lip or not rip or not lport or not rport:
-            return None
-
-        pid = self._map.get((proto, lip, lport, rip, rport))
-        if pid is None:
-            return None
-        return self._exe_key_for_pid(pid, now)
+        exe_key, _reason = self.resolve_flow(
+            proto, local_ip, local_port, remote_ip, remote_port, now=now
+        )
+        return exe_key
 
 
 class WindivertEngine:
@@ -228,7 +301,15 @@ class WindivertEngine:
         self._rules: Dict[str, int] = {}  # exe_key -> bytes_per_sec
         self._policies: Dict[str, Any] = {}
         self._buckets: Dict[Tuple[str, str], TokenBucket] = {}
-        self._stats = {"packets_seen": 0, "packets_shaped": 0, "packets_dropped": 0}
+        self._stats = {
+            "packets_seen": 0,
+            "packets_shaped": 0,
+            "packets_dropped": 0,
+            "packets_bypassed_unknown": 0,
+            "packets_bypassed_error": 0,
+            "conn_enum_errors": 0,
+            "pid_lookup_errors": 0,
+        }
         self._error: Optional[str] = None
         self._last_rules_load = 0.0
         self._last_status_write = 0.0
@@ -295,12 +376,17 @@ class WindivertEngine:
 
     # -- packet handling --------------------------------------------------
 
+    def _sync_conn_stats(self) -> None:
+        self._stats["conn_enum_errors"] = int(getattr(self._conn_table, "conn_enum_errors", 0))
+        self._stats["pid_lookup_errors"] = int(getattr(self._conn_table, "pid_lookup_errors", 0))
+
     def _handle_packet(self, packet: Any, now: float) -> bool:
         """Return True when the packet was re-injected, False when dropped."""
         self._stats["packets_seen"] += 1
         try:
             proto = _protocol_number(packet)
             if proto not in (PROTOCOL_TCP, PROTOCOL_UDP):
+                self._stats["packets_bypassed_unknown"] += 1
                 self._divert.send(packet, recalculate_checksum=False)
                 return True
 
@@ -314,10 +400,16 @@ class WindivertEngine:
                 remote_ip, remote_port = getattr(packet, "src_addr", None), getattr(packet, "src_port", None)
                 direction = "down"
 
-            exe_key = self._conn_table.exe_key_for_flow(
+            exe_key, _reason = self._conn_table.resolve_flow(
                 proto, local_ip, local_port, remote_ip, remote_port, now=now
             )
-            bps = self._rules.get(exe_key) if exe_key else None
+            self._sync_conn_stats()
+            if not exe_key:
+                self._stats["packets_bypassed_unknown"] += 1
+                self._divert.send(packet, recalculate_checksum=False)
+                return True
+
+            bps = self._rules.get(exe_key)
             if not bps:
                 self._divert.send(packet, recalculate_checksum=False)
                 return True
@@ -332,7 +424,10 @@ class WindivertEngine:
             self._stats["packets_dropped"] += 1
             return False
         except Exception as exc:
-            logger.debug("Packet handling error (passing through): %s", exc)
+            self._stats["packets_bypassed_error"] += 1
+            self._sync_conn_stats()
+            self._error = f"Packet handler fail-open error: {exc}"
+            logger.warning("Packet handling error (failing open / passing through): %s", exc)
             try:
                 self._divert.send(packet, recalculate_checksum=False)
             except Exception:
@@ -341,12 +436,46 @@ class WindivertEngine:
 
     # -- status ------------------------------------------------------------
 
+    def _degraded_reason(self) -> Optional[str]:
+        reasons = []
+        if self._rules and self._divert is None:
+            reasons.append(self._error or "WinDivert capture handle unavailable.")
+        if not getattr(self._conn_table, "_last_rebuild_ok", True):
+            err = getattr(self._conn_table, "last_enum_error", None)
+            reasons.append(f"Connection enumeration failed ({err or 'error'}); flows fail open.")
+        if self._stats["packets_bypassed_error"] > 0:
+            reasons.append(
+                f"Packet handler failed open on {self._stats['packets_bypassed_error']} packet(s)."
+            )
+        pid_errs = int(getattr(self._conn_table, "pid_lookup_errors", 0))
+        if pid_errs > 0 and self._stats["packets_bypassed_unknown"] > 0:
+            reasons.append(
+                f"Process attribution denied/failed ({pid_errs} lookup error(s)); unattributed flows fail open."
+            )
+        return " ".join(reasons) if reasons else None
+
+    def is_degraded(self) -> bool:
+        return bool(self._degraded_reason())
+
+    def _effective_runtime_status(self) -> str:
+        if not self._rules:
+            return "idle"
+        if self.is_degraded():
+            return "degraded"
+        return "running"
+
     def _status_payload(self, status: str) -> dict:
+        self._sync_conn_stats()
+        degraded_reason = self._degraded_reason()
+        effective = "degraded" if status == "running" and degraded_reason else status
         return {
             "version": 1,
             "pid": os.getpid(),
-            "status": status,
-            "error": self._error,
+            "status": effective,
+            "degraded": bool(effective == "degraded" or degraded_reason),
+            "degraded_reason": degraded_reason,
+            "fail_open_policy": "passthrough",
+            "error": self._error or degraded_reason,
             "updated_at": self._wall_time(),
             "rules": [
                 {
@@ -420,7 +549,7 @@ class WindivertEngine:
                     self._handle_packet(packet, self._monotonic())
 
                 if self._monotonic() - self._last_status_write >= STATUS_REFRESH_SECONDS:
-                    self._write_status("running")
+                    self._write_status(self._effective_runtime_status())
                     self._last_status_write = self._monotonic()
 
             self._write_status("stopped")

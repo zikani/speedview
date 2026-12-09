@@ -239,21 +239,31 @@ class BandwidthLimitService:
         exe_key = canonical_identity_key(canon)
         expected_bytes = max(1, int(policy.bits_per_second) // 8)
         deadline = time.monotonic() + 12.0
-        confirmed = False
+        confirmed_status = None
         while time.monotonic() < deadline:
             status = self._windivert.engine_status()
             if status is not None:
                 actual = _windivert_rule_bytes(status, exe_key)
                 if actual is not None and abs(actual - expected_bytes) <= 1:
-                    confirmed = True
+                    confirmed_status = status
                     break
             time.sleep(0.4)
 
-        if not confirmed:
+        if confirmed_status is None:
             policy.state = BandwidthPolicyState.CONFIGURED
             policy.last_error = "WinDivert engine is running but has not loaded this rule yet."
             self.store.upsert(policy)
             raise ServiceUnavailableError(policy.last_error)
+
+        if confirmed_status.get("status") == "degraded" or confirmed_status.get("degraded"):
+            policy.state = BandwidthPolicyState.DEGRADED
+            policy.last_error = (
+                confirmed_status.get("degraded_reason")
+                or confirmed_status.get("error")
+                or "WinDivert engine is degraded; unattributed or errored flows fail open."
+            )
+            self.store.upsert(policy)
+            return policy
 
         policy.state = BandwidthPolicyState.ACTIVE
         policy.last_error = None
@@ -359,8 +369,16 @@ class BandwidthLimitService:
                 actual_bytes = 0
             expected_bytes = max(1, int(pol.bits_per_second) // 8)
             if abs(actual_bytes - expected_bytes) <= 1:
-                pol.state = BandwidthPolicyState.ACTIVE
-                pol.last_error = None
+                if status.get("status") == "degraded" or status.get("degraded"):
+                    pol.state = BandwidthPolicyState.DEGRADED
+                    pol.last_error = (
+                        status.get("degraded_reason")
+                        or status.get("error")
+                        or "WinDivert engine is degraded; unattributed or errored flows fail open."
+                    )
+                else:
+                    pol.state = BandwidthPolicyState.ACTIVE
+                    pol.last_error = None
             else:
                 pol.state = BandwidthPolicyState.CONFIGURED
                 pol.last_error = (

@@ -10,14 +10,21 @@ import sys
 import time
 import traceback
 import tempfile
+from typing import Optional
 
 _DISPLAY_PROCS = []
+_TEMP_PREVIEW_DIRS = []
+_DEV_BOOTSTRAP_STATUS = {
+    "degraded": False,
+    "error": None,
+}
+_DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 120
 
 
-def _is_port_open(port: int) -> bool:
+def _is_port_open(port: int, host: str = '127.0.0.1') -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(0.05)
-        return sock.connect_ex(('127.0.0.1', port)) == 0
+        return sock.connect_ex((host, port)) == 0
 
 
 def _cleanup_display_procs():
@@ -39,6 +46,14 @@ def _cleanup_display_procs():
                 except OSError:
                     pass
     _DISPLAY_PROCS.clear()
+
+    for web_dir in reversed(_TEMP_PREVIEW_DIRS):
+        try:
+            if web_dir and os.path.isdir(web_dir):
+                shutil.rmtree(web_dir, ignore_errors=True)
+        except OSError:
+            pass
+    _TEMP_PREVIEW_DIRS.clear()
 
 
 def _cleanup_stale_x_lock(display_num: str = '99'):
@@ -63,35 +78,95 @@ def _cleanup_stale_x_lock(display_num: str = '99'):
 
 
 def _is_dev_preview_enabled() -> bool:
-    """Only enable embedded noVNC/Xvfb bridge during un-packaged AI Studio source dev runs."""
+    """Enable virtual display noVNC preview strictly for uncompiled Linux dev runs with PORT set."""
     if getattr(sys, "frozen", False):
         return False
     if os.environ.get("SPEEDVIEW_DISABLE_DEV_VNC") == "1":
         return False
     port_str = os.environ.get("PORT", "").strip()
-    return port_str.isdigit()
+    if not port_str.isdigit():
+        return False
+    port = int(port_str)
+    return 1 <= port <= 65535
 
 
-def _ensure_dev_preview_dependencies(port: int) -> None:
-    """
-    If a container rootfs reset wiped system Qt5/VNC packages during an AI Studio dev preview run,
-    hold `port` open with a status page while reinstalling runtime/display packages automatically.
-    """
-    if not _is_dev_preview_enabled() or platform.system() != "Linux":
-        return
+def _probe_module_present(mod_name: str, find_spec_fn) -> bool:
+    try:
+        return find_spec_fn(mod_name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
 
+
+def probe_dev_preview_dependencies(find_spec_fn=None, which_fn=None, isdir_fn=None):
+    """Safely probe parent packages before submodules so missing PyQt5 never raises."""
     import importlib.util
 
-    required_mods = ("PyQt5.QtSvg", "psutil", "requests", "packaging", "cryptography")
+    find_spec_fn = find_spec_fn or importlib.util.find_spec
+    which_fn = which_fn or shutil.which
+    isdir_fn = isdir_fn or os.path.isdir
+
+    missing_mods = []
+    if not _probe_module_present("PyQt5", find_spec_fn):
+        missing_mods.extend(["PyQt5", "PyQt5.QtSvg"])
+    elif not _probe_module_present("PyQt5.QtSvg", find_spec_fn):
+        missing_mods.append("PyQt5.QtSvg")
+
+    for mod in ("psutil", "requests", "packaging", "cryptography"):
+        if not _probe_module_present(mod, find_spec_fn):
+            missing_mods.append(mod)
+
     required_bins = ("Xvfb", "x11vnc", "websockify")
-    missing_mod = any(importlib.util.find_spec(m) is None for m in required_mods)
-    missing_bin = not all(shutil.which(cmd) for cmd in required_bins) or not os.path.isdir("/usr/share/novnc")
-    if not missing_mod and not missing_bin:
-        return
+    missing_bins = [cmd for cmd in required_bins if not which_fn(cmd)]
+    if not isdir_fn("/usr/share/novnc"):
+        missing_bins.append("/usr/share/novnc")
+
+    return (len(missing_mods) == 0 and len(missing_bins) == 0), missing_mods, missing_bins
+
+
+def _ensure_dev_preview_dependencies(
+    port: int,
+    *,
+    run_fn=None,
+    probe_fn=None,
+    venv_dir: Optional[str] = None,
+    command_timeout: int = _DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
+) -> dict:
+    """
+    Probe dev preview dependencies and install missing packages inside an isolated venv
+    with bounded timeouts when running in uncompiled Linux dev mode. Never mutates /etc/pip.conf.
+    """
+    _DEV_BOOTSTRAP_STATUS["degraded"] = False
+    _DEV_BOOTSTRAP_STATUS["error"] = None
+
+    if not _is_dev_preview_enabled() or platform.system() != "Linux":
+        return {"ok": True, "degraded": False, "error": None}
+
+    run_fn = run_fn or subprocess.run
+    probe_fn = probe_fn or probe_dev_preview_dependencies
+
+    try:
+        deps_ok, missing_mods, missing_bins = probe_fn()
+    except Exception as exc:
+        err = f"Dependency detection failed cleanly: {exc}"
+        _DEV_BOOTSTRAP_STATUS.update({"degraded": True, "error": err})
+        logging.warning("%s", err)
+        return {"ok": False, "degraded": True, "error": err}
+
+    if deps_ok:
+        return {"ok": True, "degraded": False, "error": None}
+
+    if os.environ.get("SPEEDVIEW_ALLOW_DEV_BOOTSTRAP", "").strip().lower() in ("0", "false", "no"):
+        err = f"Missing dev preview dependencies ({', '.join(missing_mods + missing_bins)})."
+        _DEV_BOOTSTRAP_STATUS.update({"degraded": True, "error": err})
+        logging.warning("%s", err)
+        return {"ok": False, "degraded": True, "error": err}
 
     geteuid = getattr(os, "geteuid", None)
     if geteuid is None or geteuid() != 0 or not shutil.which("apt-get"):
-        return
+        err = "Root apt-get unavailable for dev dependency bootstrap."
+        _DEV_BOOTSTRAP_STATUS.update({"degraded": True, "error": err})
+        logging.warning("%s", err)
+        return {"ok": False, "degraded": True, "error": err}
 
     import http.server
     import socketserver
@@ -99,12 +174,12 @@ def _ensure_dev_preview_dependencies(port: int) -> None:
 
     loading_html = (
         b"<!doctype html><html><head><meta charset='utf-8'>"
-        b"<meta http-equiv='refresh' content='3'><title>SpeedView</title>"
-        b"<style>body{margin:0;min-height:100vh;display:grid;place-items:center;"
-        b"background:#0b1220;color:#e2ecff;font-family:Inter,Segoe UI,sans-serif}"
-        b"div{text-align:center}h2{color:#22d3ee;margin-bottom:8px}</style></head>"
-        b"<body><div><h2>SpeedView Desktop</h2>"
-        b"<p>Preparing Qt5 &amp; virtual display environment...</p></div></body></html>"
+        b"<meta http-equiv='refresh' content='3'>"
+        b"<title>SpeedView</title></head>"
+        b"<body style='margin:0;min-height:100vh;display:grid;place-items:center;"
+        b"background:#0b1220;color:#e2ecff;font-family:sans-serif'>"
+        b"<div style='text-align:center'><h2>SpeedView Desktop</h2>"
+        b"<p>Installing virtual display dependencies...</p></div></body></html>"
     )
 
     class _LoaderHandler(http.server.BaseHTTPRequestHandler):
@@ -123,15 +198,14 @@ def _ensure_dev_preview_dependencies(port: int) -> None:
 
     httpd = None
     try:
-        if not _is_port_open(port):
+        if not _is_port_open(port, host="127.0.0.1"):
             httpd = _LoaderServer(("0.0.0.0", port), _LoaderHandler)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
-        logging.info("Installing missing SpeedView dev display & Python packages...")
         apt_env = os.environ.copy()
         apt_env["DEBIAN_FRONTEND"] = "noninteractive"
-        subprocess.run(["apt-get", "update", "-qq"], env=apt_env, check=False)
-        subprocess.run(
+        run_fn(["apt-get", "update", "-qq"], env=apt_env, check=True, timeout=command_timeout)
+        run_fn(
             [
                 "apt-get",
                 "install",
@@ -140,13 +214,9 @@ def _ensure_dev_preview_dependencies(port: int) -> None:
                 "--no-install-recommends",
                 "-o",
                 "Dpkg::Options::=--force-confold",
+                "python3-venv",
                 "python3-pyqt5",
                 "python3-pyqt5.qtsvg",
-                "python3-psutil",
-                "python3-requests",
-                "python3-packaging",
-                "python3-cryptography",
-                "speedtest-cli",
                 "xvfb",
                 "xauth",
                 "x11vnc",
@@ -158,19 +228,32 @@ def _ensure_dev_preview_dependencies(port: int) -> None:
                 "libxkbcommon-x11-0",
             ],
             env=apt_env,
-            check=False,
+            check=True,
+            timeout=command_timeout,
         )
-        req_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
-        if os.path.isfile(req_file) and shutil.which("pip3"):
-            if not os.path.isfile("/etc/pip.conf"):
-                with open("/etc/pip.conf", "w", encoding="utf-8") as f:
-                    f.write("[global]\nbreak-system-packages = true\n")
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", req_file],
-                check=False,
+
+        project_root = os.path.dirname(os.path.abspath(__file__))
+        req_file = os.path.join(project_root, "requirements.txt")
+        if os.path.isfile(req_file):
+            target_venv = venv_dir or os.path.join(project_root, ".venv")
+            venv_python = os.path.join(target_venv, "bin", "python")
+            if not os.path.isfile(venv_python):
+                run_fn(
+                    [sys.executable, "-m", "venv", "--system-site-packages", target_venv],
+                    check=True,
+                    timeout=command_timeout,
+                )
+            run_fn(
+                [venv_python, "-m", "pip", "install", "--no-cache-dir", "-q", "-r", req_file],
+                check=True,
+                timeout=command_timeout,
             )
-    except Exception as exc:
-        logging.warning("Dev preview package bootstrap encountered an error: %s", exc)
+        return {"ok": True, "degraded": False, "error": None}
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as exc:
+        err = f"Dev preview dependency bootstrap failed ({exc}); falling back to offscreen mode."
+        _DEV_BOOTSTRAP_STATUS.update({"degraded": True, "error": err})
+        logging.error("%s", err)
+        return {"ok": False, "degraded": True, "error": err}
     finally:
         if httpd is not None:
             try:
@@ -180,49 +263,42 @@ def _ensure_dev_preview_dependencies(port: int) -> None:
                 pass
 
 
+def _prepare_novnc_web_dir() -> str:
+    source_dir = "/usr/share/novnc"
+    web_dir = tempfile.mkdtemp(prefix="speedview_novnc_")
+    _TEMP_PREVIEW_DIRS.append(web_dir)
+    for name in os.listdir(source_dir):
+        if name == "index.html":
+            continue
+        os.symlink(os.path.join(source_dir, name), os.path.join(web_dir, name))
+    with open(os.path.join(web_dir, "index.html"), "w", encoding="utf-8") as f:
+        f.write(
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<meta http-equiv='refresh' content='0; url=vnc.html?autoconnect=true&resize=scale'>"
+            "<title>SpeedView</title></head><body></body></html>"
+        )
+    return web_dir
+
+
 def _start_virtual_display_server(port: int) -> bool:
-    if getattr(sys, "frozen", False):
+    if not _is_dev_preview_enabled():
         return False
-    if _is_port_open(port):
+
+    if _is_port_open(port, host="127.0.0.1"):
         return False
     required_bins = ('Xvfb', 'x11vnc', 'websockify')
-    if not all(shutil.which(cmd) for cmd in required_bins) or not os.path.isdir('/usr/share/novnc'):
+    if not all(shutil.which(cmd) for cmd in required_bins):
+        return False
+    if not os.path.isdir('/usr/share/novnc'):
         return False
 
     _cleanup_stale_x_lock('99')
-    novnc_index = '/usr/share/novnc/index.html'
-    try:
-        needs_redirect = True
-        if os.path.isfile(novnc_index):
-            with open(novnc_index, 'r', encoding='utf-8', errors='ignore') as f:
-                if 'vnc_lite.html?scale=true' in f.read():
-                    needs_redirect = False
-        if needs_redirect:
-            with open(novnc_index, 'w', encoding='utf-8') as f:
-                f.write(
-                    '<!doctype html><html><head><meta charset="utf-8" />'
-                    '<meta http-equiv="refresh" content="0; url=vnc_lite.html?scale=true" />'
-                    '<title>SpeedView Desktop</title></head><body>'
-                    '<script>window.location.replace("vnc_lite.html?scale=true");</script>'
-                    '</body></html>'
-                )
-    except OSError:
-        pass
     display_env = os.environ.copy()
     display_env['DISPLAY'] = ':99'
     temp_dir = tempfile.gettempdir()
     vnc_port = 5900
 
     try:
-        # Start websockify first so PORT binds within control-plane-api's 1.5s startup window
-        with open(os.path.join(temp_dir, 'websockify.log'), 'ab') as ws_log:
-            websockify = subprocess.Popen(
-                ['websockify', '--web=/usr/share/novnc', str(port), f'127.0.0.1:{vnc_port}'],
-                stdout=ws_log,
-                stderr=subprocess.STDOUT,
-            )
-        _DISPLAY_PROCS.append(websockify)
-
         with open(os.path.join(temp_dir, 'xvfb.log'), 'ab') as xvfb_log:
             xvfb = subprocess.Popen(
                 ['Xvfb', ':99', '-screen', '0', '900x700x24'],
@@ -273,17 +349,31 @@ def _start_virtual_display_server(port: int) -> bool:
         while time.monotonic() < deadline:
             if x11vnc.poll() is not None:
                 raise RuntimeError('x11vnc exited early')
-            if _is_port_open(vnc_port):
+            if _is_port_open(vnc_port, host='127.0.0.1'):
                 break
             time.sleep(0.02)
         else:
             raise TimeoutError('Timed out waiting for x11vnc')
 
-        deadline = time.monotonic() + 1.5
+        web_dir = _prepare_novnc_web_dir()
+        with open(os.path.join(temp_dir, 'websockify.log'), 'ab') as ws_log:
+            websockify = subprocess.Popen(
+                [
+                    'websockify',
+                    '--web', web_dir,
+                    str(port),
+                    f'127.0.0.1:{vnc_port}',
+                ],
+                stdout=ws_log,
+                stderr=subprocess.STDOUT,
+            )
+        _DISPLAY_PROCS.append(websockify)
+
+        deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if websockify.poll() is not None:
                 raise RuntimeError('websockify exited early')
-            if _is_port_open(port):
+            if _is_port_open(port, host='127.0.0.1'):
                 break
             time.sleep(0.02)
         else:
@@ -297,7 +387,7 @@ def _start_virtual_display_server(port: int) -> bool:
 
         signal.signal(signal.SIGTERM, _handle_sigterm)
         os.environ['DISPLAY'] = ':99'
-        logging.info('Started dev-only virtual display server on DISPLAY=:99 (loopback VNC -> noVNC port %s)', port)
+        logging.info('Started dev preview noVNC server on port %s (Xvfb :99 -> 127.0.0.1:%s)', port, vnc_port)
         return True
     except Exception as exc:
         logging.warning('Virtual display server failed (%s); falling back to offscreen', exc)
@@ -318,8 +408,8 @@ def _configure_headless_qt():
             os.environ['XDG_RUNTIME_DIR'] = runtime_dir
         if _is_dev_preview_enabled():
             port = int(os.environ['PORT'].strip())
-            _ensure_dev_preview_dependencies(port)
-            if _start_virtual_display_server(port):
+            boot = _ensure_dev_preview_dependencies(port)
+            if boot.get("ok") and _start_virtual_display_server(port):
                 return
         os.environ['QT_QPA_PLATFORM'] = 'offscreen'
         logging.info('No display detected on Linux; using QT_QPA_PLATFORM=offscreen')
