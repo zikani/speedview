@@ -341,6 +341,68 @@ class TestBandwidthLimitService(unittest.TestCase):
                 fw_clean.assert_called_once()
                 bw_clean.assert_called_once()
 
+    def test_directional_policy_fallback_to_qos_startup_and_shutdown(self):
+        from speedview.models.firewall_app import canonical_identity_key
+        from speedview.platform.windows.com_runtime import ServiceUnavailableError
+        from speedview.platform.windows.windivert_provider import WindivertCapability
+
+        app_exe = "C:\\Apps\\media.exe"
+        with tempfile.TemporaryDirectory() as td:
+            store = BandwidthPolicyStore(os.path.join(td, "bw.json"))
+            harness = _QosTestHarness(edition="Professional", psched_running=True, admin=True)
+
+            class _FailingDriverWindivert:
+                def __init__(self):
+                    self.stopped = 0
+                    self.ensured = 0
+
+                def probe_capabilities(self):
+                    return WindivertCapability(supported=True, inbound_supported=True, outbound_supported=True)
+
+                def ensure_engine_running(self):
+                    self.ensured += 1
+                    raise ServiceUnavailableError("WinDivert64.sys blocked by driver signing policy.")
+
+                def engine_status(self):
+                    return None
+
+                def stop_engine(self):
+                    self.stopped += 1
+                    return True
+
+            wd = _FailingDriverWindivert()
+            svc = BandwidthLimitService(
+                store=store,
+                provider=harness.make_provider(),
+                windivert_provider=wd,
+                platform_name="Windows",
+                path_exists_fn=lambda p: p == app_exe,
+            )
+
+            # Requesting inbound-only when WinDivert fails must raise (QoS cannot throttle download)
+            with self.assertRaises(ServiceUnavailableError):
+                svc.apply_limit(app_exe, "Media", 5, "Mbps", direction="inbound")
+
+            # Requesting "both" when WinDivert fails falls back seamlessly to Windows Policy QoS (outbound)
+            pol = svc.apply_limit(app_exe, "Media", 5, "Mbps", direction="both")
+            self.assertEqual(pol.state, BandwidthPolicyState.ACTIVE)
+            self.assertEqual(pol.backend, "qos")
+            self.assertEqual(pol.direction, "outbound")
+            self.assertIn("fallback", (pol.last_error or "").lower())
+            self.assertEqual(pol.effective_rates_bps(), (0, 5_000_000))
+
+            # Startup reconciliation & clean shutdown
+            reconciled = svc.reconcile_on_startup(allow_uac=False)
+            self.assertEqual(len(reconciled), 1)
+            self.assertEqual(reconciled[0].state, BandwidthPolicyState.ACTIVE)
+            svc.shutdown()
+            self.assertGreaterEqual(wd.stopped, 1)
+
+            # Elevated helper rejects invalid firewall profile
+            with self.assertRaises(ValueError):
+                execute_elevated_request({"op": "firewall_profile_set", "payload": {"profile": "Bogus", "enabled": False}})
+            self.assertIn(canonical_identity_key(app_exe), store.load())
+
 
 if __name__ == "__main__":
     unittest.main()

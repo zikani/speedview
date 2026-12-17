@@ -38,6 +38,8 @@ from speedview.controllers.network_controller import NetworkController
 from speedview.controllers.speed_controller import SpeedController
 from speedview.models.settings import Settings
 from speedview.models.data_usage import DataUsageTracker
+from speedview.services.bandwidth_limit_service import BandwidthLimitService
+from speedview.services.firewall_service import FirewallService
 from speedview.update.updater import UpdateChecker
 from speedview.utils.icon_utils import get_app_icon
 from .update_dialog import UpdateDialog
@@ -52,7 +54,15 @@ class MainWindow(QWidget):
     _THRESHOLD_HYSTERESIS_RATIO = 0.80
     _THRESHOLD_COOLDOWN_SECONDS = 300.0
 
-    def __init__(self, settings=None, speed_controller=None, network_controller=None, data_usage_tracker=None):
+    def __init__(
+        self,
+        settings=None,
+        speed_controller=None,
+        network_controller=None,
+        data_usage_tracker=None,
+        firewall_service=None,
+        bandwidth_service=None,
+    ):
         super().__init__()
         self.settings = settings or Settings()
         self.speed_controller = speed_controller or SpeedController(self.settings)
@@ -60,6 +70,8 @@ class MainWindow(QWidget):
             selected_interface=self.settings.selected_interface
         )
         self.data_usage_tracker = data_usage_tracker or DataUsageTracker()
+        self.firewall_service = firewall_service or FirewallService()
+        self.bandwidth_service = bandwidth_service or BandwidthLimitService(enable_windivert=True)
         self.floating_window = None
         self._firewall_window = None
         self._test_dialog = None
@@ -104,6 +116,7 @@ class MainWindow(QWidget):
         # Poll timer every 6h; UpdateChecker enforces the 3-day GitHub API cooldown
         self.update_timer.start(6 * 60 * 60 * 1000)
         QTimer.singleShot(2500, self.start_background_update_check)
+        QTimer.singleShot(1200, self._start_background_bandwidth_reconcile)
 
         self.update_display()
 
@@ -111,6 +124,24 @@ class MainWindow(QWidget):
             self.toggle_float_mode(force=True)
         elif self.settings.start_minimized:
             self.hide()
+
+    def _start_background_bandwidth_reconcile(self):
+        if self._force_quit or self.bandwidth_service is None:
+            return
+        try:
+            if not self.bandwidth_service.get_all_policies():
+                return
+        except Exception:
+            return
+
+        def _worker():
+            try:
+                if not self._force_quit:
+                    self.bandwidth_service.reconcile_on_startup(allow_uac=False)
+            except Exception as exc:
+                logging.debug("Background bandwidth reconciliation skipped: %s", exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def setup_ui(self):
         """Initialize the frameless translucent SVG user interface (no menu bar or box background)."""
@@ -484,7 +515,11 @@ class MainWindow(QWidget):
             self._firewall_window.raise_()
             self._firewall_window.activateWindow()
             return
-        self._firewall_window = FirewallWindow(parent=None)
+        self._firewall_window = FirewallWindow(
+            firewall_service=self.firewall_service,
+            bandwidth_service=self.bandwidth_service,
+            parent=None,
+        )
         self._firewall_window.show()
         self._firewall_window.raise_()
         self._firewall_window.activateWindow()
@@ -492,7 +527,12 @@ class MainWindow(QWidget):
     def open_data_usage(self, close_main=False):
         """Open the SVG Data Usage window showing App | Data | Date and Daily/Monthly totals."""
         if self._usage_dialog is None:
-            self._usage_dialog = DataUsageDialog(tracker=self.data_usage_tracker, parent=None)
+            self._usage_dialog = DataUsageDialog(
+                tracker=self.data_usage_tracker,
+                bandwidth_service=self.bandwidth_service,
+                firewall_service=self.firewall_service,
+                parent=None,
+            )
             self._usage_dialog.closed.connect(self._on_child_closed_open_float)
         else:
             self._usage_dialog.refresh_display()
@@ -743,6 +783,12 @@ class MainWindow(QWidget):
                 self.data_usage_tracker.close()
             except Exception as e:
                 logging.warning("Error closing data usage tracker: %s", e)
+
+        if self.bandwidth_service is not None and hasattr(self.bandwidth_service, 'shutdown'):
+            try:
+                self.bandwidth_service.shutdown()
+            except Exception as e:
+                logging.warning("Error shutting down bandwidth service: %s", e)
 
         if self.tray is not None and hasattr(self.tray, 'hide'):
             self.tray.hide()

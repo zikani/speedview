@@ -1,12 +1,15 @@
+import json
 import logging
 import ntpath
 import os
 import platform
 import re
+import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import psutil
 
+from speedview.config.config import FIREWALL_OVERRIDES_FILE
 from speedview.models.firewall_app import (
     ApplicationIdentity,
     FirewallRuleState,
@@ -16,11 +19,14 @@ from speedview.models.firewall_app import (
     is_windows_style_path,
     merge_application_records,
 )
-from speedview.platform.windows.com_runtime import ServiceUnavailableError, WindowsProviderError
+from speedview.platform.windows.com_runtime import ServiceUnavailableError, WindowsProviderError, is_admin
 from speedview.platform.windows.firewall_com_provider import (
     SPEEDVIEW_FIREWALL_GROUP,
+    FirewallStatusSnapshot,
     WindowsFirewallComProvider,
 )
+from speedview.platform.windows.network_kill import terminate_executable_connections
+from speedview.platform.windows.wfp_provider import WindowsWfpProvider
 from speedview.services.win_ops import (
     InvalidExecutableError,
     validate_existing_executable,
@@ -48,8 +54,82 @@ def _friendly_name_from_exe(exe_path: Optional[str], fallback: str = "") -> str:
     return (fallback or "Unknown Application").strip()
 
 
+class FirewallOverrideStore:
+    """Atomic JSON store tracking external rule names temporarily disabled by aggressive mode."""
+
+    def __init__(self, store_file: Optional[str] = None):
+        self.store_file = store_file or FIREWALL_OVERRIDES_FILE
+
+    def load(self) -> Dict[str, dict]:
+        if not self.store_file or not os.path.isfile(self.store_file):
+            return {}
+        try:
+            with open(self.store_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def save(self, data: Dict[str, dict]) -> None:
+        if not self.store_file:
+            return
+        parent = os.path.dirname(os.path.abspath(self.store_file))
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".fw_overrides_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, self.store_file)
+            tmp_path = None
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def record_overridden(self, executable_path: str, rule_names: List[str]) -> None:
+        if not rule_names:
+            return
+        key = canonical_identity_key(executable_path)
+        data = self.load()
+        entry = data.get(key) or {"executable_path": executable_path, "rule_names": []}
+        existing = list(entry.get("rule_names") or [])
+        for name in rule_names:
+            if name and name not in existing:
+                existing.append(name)
+        entry["executable_path"] = executable_path
+        entry["rule_names"] = existing
+        data[key] = entry
+        self.save(data)
+
+    def pop_overridden(self, executable_path: str) -> List[str]:
+        key = canonical_identity_key(executable_path)
+        data = self.load()
+        entry = data.pop(key, None)
+        if entry is None:
+            return []
+        self.save(data)
+        return [str(n) for n in (entry.get("rule_names") or []) if n]
+
+    def pop_all(self) -> List[dict]:
+        data = self.load()
+        if not data:
+            return []
+        entries = list(data.values())
+        self.save({})
+        return entries
+
+
 class FirewallService:
-    """Service layer managing desktop app discovery and SpeedView-owned Windows Defender Firewall rules via COM."""
+    """Service layer managing desktop app discovery, Windows Firewall profiles, and SpeedView-owned COM/WFP rules."""
 
     def __init__(
         self,
@@ -58,13 +138,23 @@ class FirewallService:
         path_exists_fn: Optional[Callable[[str], bool]] = None,
         net_connections_fn: Optional[Callable[..., List[Any]]] = None,
         process_factory: Optional[Callable[[int], Any]] = None,
+        wfp_provider: Optional[WindowsWfpProvider] = None,
+        override_store: Optional[FirewallOverrideStore] = None,
+        conn_killer_fn: Optional[Callable[[str], int]] = None,
     ):
         self._platform = platform_name or (provider._platform if provider is not None else platform.system())
         self.provider = provider or WindowsFirewallComProvider(platform_name=self._platform)
         self._path_exists_fn = path_exists_fn or os.path.isfile
         self._net_connections_fn = net_connections_fn or psutil.net_connections
         self._process_factory = process_factory or psutil.Process
+        self.wfp_provider = wfp_provider or WindowsWfpProvider(
+            platform_name=self._platform,
+            is_admin_fn=getattr(self.provider, "_is_admin_fn", is_admin),
+        )
+        self.override_store = override_store or FirewallOverrideStore()
+        self._conn_killer_fn = conn_killer_fn
         self.last_profile_summary: str = ""
+        self.last_status_snapshot: Optional[FirewallStatusSnapshot] = None
 
     @property
     def is_windows(self) -> bool:
@@ -151,6 +241,48 @@ class FirewallService:
         records.extend(self._discover_active_network_apps())
         return merge_application_records(records)
 
+    def get_firewall_status(self) -> FirewallStatusSnapshot:
+        """Query Windows Defender Firewall service & Domain/Private/Public profile states."""
+        snap = self.provider.get_firewall_status()
+        self.last_status_snapshot = snap
+        self.last_profile_summary = snap.summary
+        return snap
+
+    def set_firewall_profile_enabled(self, profile: str, enabled: bool) -> FirewallStatusSnapshot:
+        """Enable or disable Windows Defender Firewall profile(s): Domain, Private, Public, or All."""
+        if not self.is_windows:
+            raise ServiceUnavailableError("Windows Defender Firewall profiles can only be modified on Windows.")
+        snap = self.provider.set_profile_enabled(profile, enabled)
+        self.last_status_snapshot = snap
+        self.last_profile_summary = snap.summary
+        return snap
+
+    def start_firewall_service(self) -> FirewallStatusSnapshot:
+        """Attempt to start Windows Defender Firewall (BFE / MpsSvc) when stopped."""
+        if not self.is_windows:
+            raise ServiceUnavailableError("Windows Defender Firewall service can only be started on Windows.")
+        snap = self.provider.start_firewall_service()
+        self.last_status_snapshot = snap
+        self.last_profile_summary = snap.summary
+        return snap
+
+    def terminate_app_connections(self, executable_path: str) -> int:
+        """Immediately close active IPv4 TCP connections owned by processes running `executable_path`."""
+        canon = validate_existing_executable(executable_path, path_exists_fn=self._path_exists_fn)
+        if not self.is_windows:
+            return 0
+        if self._conn_killer_fn is not None:
+            return int(self._conn_killer_fn(canon))
+        if not getattr(self.provider, "_is_admin_fn", is_admin)():
+            resp = self.provider._elevated_runner("terminate_app_connections", {"executable_path": canon})
+            return int(resp.get("terminated") or 0)
+        return terminate_executable_connections(
+            canon,
+            platform_name=self._platform,
+            net_connections_fn=self._net_connections_fn,
+            process_factory=self._process_factory,
+        )
+
     def query_firewall_rules(self) -> Tuple[bool, List[dict], Optional[str]]:
         """
         Freshly query Windows Defender Firewall policy & rules via COM provider.
@@ -159,10 +291,12 @@ class FirewallService:
         if not self.is_windows:
             msg = "Windows Defender Firewall management requires Windows 10/11."
             self.last_profile_summary = msg
+            self.last_status_snapshot = FirewallStatusSnapshot(service_running=False, summary=msg)
             return False, [], msg
 
         try:
             status = self.provider.get_firewall_status()
+            self.last_status_snapshot = status
             self.last_profile_summary = status.summary
             if not status.service_running:
                 return False, [], status.summary or "Windows Defender Firewall service (MpsSvc) is unavailable."
@@ -276,7 +410,16 @@ class FirewallService:
         self._apply_rules_to_apps([app], rules, service_available=True)
         return app
 
-    def _apply_app_rule(self, executable_path: str, display_name: str, action: str) -> ApplicationIdentity:
+    def _apply_app_rule(
+        self,
+        executable_path: str,
+        display_name: str,
+        action: str,
+        aggressive: bool = False,
+        kill_connections: Optional[bool] = None,
+        override_conflicts: Optional[bool] = None,
+        use_wfp: Optional[bool] = None,
+    ) -> ApplicationIdentity:
         if action not in ("Allow", "Block"):
             raise ValueError(f"Unsupported firewall rule action: {action!r}")
 
@@ -286,12 +429,46 @@ class FirewallService:
 
         prefix = build_app_rule_prefix(canon)
         label = (display_name or _friendly_name_from_exe(canon)).strip()
-        self.provider.upsert_app_rules(
-            executable_path=canon,
-            display_name=label,
-            rule_prefix=prefix,
-            action=action,
-        )
+
+        do_kill = bool(aggressive if kill_connections is None else kill_connections)
+        do_override = bool(aggressive if override_conflicts is None else override_conflicts)
+        do_wfp = bool(aggressive if use_wfp is None else use_wfp)
+
+        overridden_names: List[str] = []
+        wfp_count = 0
+        killed_count = 0
+
+        if not (do_kill or do_override or do_wfp):
+            self.provider.upsert_app_rules(
+                executable_path=canon,
+                display_name=label,
+                rule_prefix=prefix,
+                action=action,
+            )
+        else:
+            res = self.provider.apply_app_policy_extended(
+                executable_path=canon,
+                display_name=label,
+                rule_prefix=prefix,
+                action=action,
+                override_conflicts=do_override,
+                kill_connections=do_kill,
+                use_wfp=do_wfp,
+                wfp_provider=self.wfp_provider,
+                conn_killer_fn=self._conn_killer_fn,
+            )
+            overridden_names = list(res.get("overridden_rules") or [])
+            wfp_count = int(res.get("wfp_filters") or 0)
+            killed_count = int(res.get("terminated_connections") or 0)
+            if overridden_names:
+                self.override_store.record_overridden(canon, overridden_names)
+
+        # Ensure WFP block filters are cleared when explicitly allowing an app
+        if action == "Allow" and not do_wfp:
+            try:
+                self.wfp_provider.unblock_app(canon)
+            except Exception:
+                pass
 
         verified = self._verify_app_state(canon)
         expected = FirewallRuleState.ALLOWED if action == "Allow" else FirewallRuleState.BLOCKED
@@ -299,18 +476,51 @@ class FirewallService:
             raise WindowsProviderError(
                 f"Windows Firewall COM query did not confirm {expected.value} rule for {canon}."
             )
+        verified.terminated_connections = killed_count
+        verified.wfp_blocked = wfp_count > 0
+        verified.external_rules_overridden = len(overridden_names)
         return verified
 
-    def allow_app(self, executable_path: str, display_name: str = "") -> ApplicationIdentity:
-        """Create or update SpeedView-owned inbound/outbound Allow rules for a validated executable."""
-        return self._apply_app_rule(executable_path, display_name, action="Allow")
+    def allow_app(
+        self,
+        executable_path: str,
+        display_name: str = "",
+        aggressive: bool = False,
+        override_conflicts: Optional[bool] = None,
+    ) -> ApplicationIdentity:
+        """Create or update SpeedView-owned inbound/outbound Allow rules (with optional aggressive conflict override)."""
+        return self._apply_app_rule(
+            executable_path,
+            display_name,
+            action="Allow",
+            aggressive=aggressive,
+            kill_connections=False,
+            override_conflicts=override_conflicts,
+            use_wfp=aggressive,
+        )
 
-    def block_app(self, executable_path: str, display_name: str = "") -> ApplicationIdentity:
-        """Create or update SpeedView-owned inbound/outbound Block rules (never disables Windows Firewall)."""
-        return self._apply_app_rule(executable_path, display_name, action="Block")
+    def block_app(
+        self,
+        executable_path: str,
+        display_name: str = "",
+        aggressive: bool = False,
+        kill_connections: Optional[bool] = None,
+        override_conflicts: Optional[bool] = None,
+        use_wfp: Optional[bool] = None,
+    ) -> ApplicationIdentity:
+        """Create or update SpeedView-owned inbound/outbound Block rules (+ optional socket kill, WFP block, conflict override)."""
+        return self._apply_app_rule(
+            executable_path,
+            display_name,
+            action="Block",
+            aggressive=aggressive,
+            kill_connections=kill_connections,
+            override_conflicts=override_conflicts,
+            use_wfp=use_wfp,
+        )
 
     def remove_app_rule(self, executable_path: str) -> ApplicationIdentity:
-        """Remove ONLY SpeedView-owned rules for this executable, restoring default/Windows behavior."""
+        """Remove SpeedView COM/WFP rules for `executable_path` and restore any SpeedView-disabled external rules."""
         canon = canonicalize_executable_path(executable_path)
         if not canon:
             raise InvalidExecutableError("A canonical executable path is required to remove SpeedView rules.")
@@ -318,7 +528,38 @@ class FirewallService:
             raise ServiceUnavailableError("Windows Defender Firewall rules can only be removed on Windows.")
 
         prefix = build_app_rule_prefix(canon)
-        self.provider.remove_app_rules(prefix)
+        restore_names = self.override_store.pop_overridden(canon)
+
+        if not getattr(self.provider, "_is_admin_fn", is_admin)() and restore_names:
+            self.provider._elevated_runner(
+                "firewall_remove",
+                {
+                    "rule_prefix": prefix,
+                    "executable_path": canon,
+                    "restore_rules": restore_names,
+                },
+            )
+            self.provider._verify_rules_readback(
+                rule_prefix=prefix,
+                expected_exe=None,
+                expected_action=None,
+                expect_present=False,
+            )
+        else:
+            self.provider.remove_app_rules(prefix)
+            try:
+                self.wfp_provider.unblock_app(canon)
+            except Exception:
+                pass
+            if restore_names:
+                try:
+                    self.provider.set_external_rules_enabled(
+                        executable_path=canon,
+                        enabled=True,
+                        rule_names=restore_names,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to restore external rules for %s: %s", canon, exc)
 
         verified = self._verify_app_state(canon)
         if verified.firewall_state in (FirewallRuleState.ALLOWED, FirewallRuleState.BLOCKED):
@@ -326,7 +567,33 @@ class FirewallService:
         return verified
 
     def cleanup_all_rules(self) -> int:
-        """Remove all SpeedView-owned firewall rules cleanly (e.g., on uninstall)."""
+        """Remove all SpeedView-owned firewall rules and restore any overridden external rules cleanly."""
         if not self.is_windows:
             return 0
-        return int(self.provider.cleanup_all_rules())
+        restore_entries = self.override_store.pop_all()
+        if not getattr(self.provider, "_is_admin_fn", is_admin)() and restore_entries:
+            resp = self.provider._elevated_runner(
+                "firewall_cleanup",
+                {"restore_entries": restore_entries},
+            )
+            return int(resp.get("removed") or 0)
+
+        removed = int(self.provider.cleanup_all_rules())
+        for entry in restore_entries:
+            exe = str(entry.get("executable_path") or "")
+            rule_names = [str(n) for n in (entry.get("rule_names") or []) if n]
+            if exe:
+                try:
+                    self.wfp_provider.unblock_app(exe)
+                except Exception:
+                    pass
+                if rule_names:
+                    try:
+                        self.provider.set_external_rules_enabled(
+                            executable_path=exe,
+                            enabled=True,
+                            rule_names=rule_names,
+                        )
+                    except Exception:
+                        pass
+        return removed

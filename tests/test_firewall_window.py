@@ -170,6 +170,36 @@ class TestFirewallWindow(unittest.TestCase):
             mw.deleteLater()
             self._drain_events()
 
+    def test_firewall_window_profile_bar_and_throttle_badge(self):
+        from speedview.models.bandwidth_policy import BandwidthPolicy
+        from speedview.platform.windows.firewall_com_provider import FirewallStatusSnapshot
+
+        svc = _StubFirewallService()
+        win = FirewallWindow(firewall_service=svc, auto_refresh=False)
+        snap = FirewallStatusSnapshot(
+            service_running=True,
+            active_profiles=["Private"],
+            profiles_enabled={"Domain": True, "Private": True, "Public": False},
+            summary="Windows Defender Firewall active (Private profile).",
+        )
+        win._on_profile_completed(snap, "")
+        self.assertEqual(win._profile_buttons["Private"].text(), "Private: ON *")
+        self.assertEqual(win._profile_buttons["Public"].text(), "Public: OFF")
+
+        win._on_refresh_completed(svc.apps, True, snap.summary, "")
+        pol = BandwidthPolicy.create("C:\\Apps\\browser.exe", "Sample Browser", 5, "Mbps", direction="both")
+        win._on_throttle_completed("apply", "C:\\Apps\\browser.exe", pol, "")
+        self._drain_events()
+
+        row = win._row_widgets["c:\\apps\\browser.exe"]
+        self.assertIsNotNone(row.throttle_badge)
+        self.assertIn("5 Mbps", row.throttle_badge.text())
+        self.assertIn("Bandwidth limit verified", win.status_label.text())
+
+        win.close()
+        win.deleteLater()
+        self._drain_events()
+
 
 if __name__ == "__main__":
     unittest.main()

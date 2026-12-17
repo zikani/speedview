@@ -22,6 +22,13 @@ VALID_BANDWIDTH_UNITS = ("Kbps", "Mbps")
 MIN_LIMIT_KBPS = 1
 MAX_LIMIT_KBPS = 10_000_000  # 10 Gbps ceiling
 BANDWIDTH_DIRECTION_OUTBOUND = "outbound"
+BANDWIDTH_DIRECTION_INBOUND = "inbound"
+BANDWIDTH_DIRECTION_BOTH = "both"
+VALID_BANDWIDTH_DIRECTIONS = (
+    BANDWIDTH_DIRECTION_BOTH,
+    BANDWIDTH_DIRECTION_OUTBOUND,
+    BANDWIDTH_DIRECTION_INBOUND,
+)
 BANDWIDTH_DIRECTION_LABEL = "Upload / Outbound"
 POLICY_STORE_VERSION = 1
 
@@ -89,11 +96,29 @@ class BandwidthPolicy:
     limit_unit: str
     limit_kbps: int
     bits_per_second: int
-    direction: str = BANDWIDTH_DIRECTION_OUTBOUND
+    direction: str = BANDWIDTH_DIRECTION_BOTH
     enabled: bool = True
     state: BandwidthPolicyState = BandwidthPolicyState.CONFIGURED
     last_error: Optional[str] = None
     updated_at: str = ""
+    upload_bits_per_second: Optional[int] = None
+    download_bits_per_second: Optional[int] = None
+    backend: str = "auto"
+
+    def effective_rates_bps(self) -> Tuple[int, int]:
+        """Return (download_bps, upload_bps) where 0 means unthrottled in that direction."""
+        if not self.enabled:
+            return 0, 0
+        base = max(0, int(self.bits_per_second or 0))
+        if self.direction == BANDWIDTH_DIRECTION_OUTBOUND:
+            up = int(self.upload_bits_per_second) if self.upload_bits_per_second is not None else base
+            return 0, max(0, up)
+        if self.direction == BANDWIDTH_DIRECTION_INBOUND:
+            down = int(self.download_bits_per_second) if self.download_bits_per_second is not None else base
+            return max(0, down), 0
+        down = int(self.download_bits_per_second) if self.download_bits_per_second is not None else base
+        up = int(self.upload_bits_per_second) if self.upload_bits_per_second is not None else base
+        return max(0, down), max(0, up)
 
     @classmethod
     def create(
@@ -104,11 +129,16 @@ class BandwidthPolicy:
         limit_unit: str = "Mbps",
         enabled: bool = True,
         state: BandwidthPolicyState = BandwidthPolicyState.CONFIGURED,
+        direction: str = BANDWIDTH_DIRECTION_BOTH,
+        upload_bits_per_second: Optional[int] = None,
+        download_bits_per_second: Optional[int] = None,
+        backend: str = "auto",
     ) -> "BandwidthPolicy":
         canon = canonicalize_executable_path(executable_path)
         if not canon:
             raise BandwidthValidationError("A canonical executable path is required before creating a bandwidth policy.")
         val, unit, limit_kbps, bps = validate_bandwidth_limit(limit_value, limit_unit)
+        norm_dir = direction if direction in VALID_BANDWIDTH_DIRECTIONS else BANDWIDTH_DIRECTION_OUTBOUND
         now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         return cls(
             policy_id=build_qos_policy_name(canon),
@@ -118,10 +148,13 @@ class BandwidthPolicy:
             limit_unit=unit,
             limit_kbps=limit_kbps,
             bits_per_second=bps,
-            direction=BANDWIDTH_DIRECTION_OUTBOUND,
+            direction=norm_dir,
             enabled=bool(enabled),
             state=state,
             updated_at=now_iso,
+            upload_bits_per_second=int(upload_bits_per_second) if upload_bits_per_second is not None else None,
+            download_bits_per_second=int(download_bits_per_second) if download_bits_per_second is not None else None,
+            backend=str(backend or "auto"),
         )
 
     def to_dict(self) -> dict:
@@ -138,6 +171,9 @@ class BandwidthPolicy:
             "state": self.state.value if isinstance(self.state, BandwidthPolicyState) else str(self.state),
             "last_error": self.last_error,
             "updated_at": self.updated_at,
+            "upload_bits_per_second": self.upload_bits_per_second,
+            "download_bits_per_second": self.download_bits_per_second,
+            "backend": self.backend,
         }
 
     @classmethod
@@ -162,9 +198,11 @@ class BandwidthPolicy:
             state = BandwidthPolicyState.CONFIGURED
 
         raw_direction = str(raw.get("direction") or BANDWIDTH_DIRECTION_OUTBOUND)
-        if raw_direction not in (BANDWIDTH_DIRECTION_OUTBOUND, "both"):
+        if raw_direction not in VALID_BANDWIDTH_DIRECTIONS:
             raw_direction = BANDWIDTH_DIRECTION_OUTBOUND
         policy_id = str(raw.get("policy_id") or build_qos_policy_name(canon))
+        up_raw = raw.get("upload_bits_per_second")
+        down_raw = raw.get("download_bits_per_second")
         return cls(
             policy_id=policy_id,
             executable_path=canon,
@@ -178,6 +216,9 @@ class BandwidthPolicy:
             state=state,
             last_error=raw.get("last_error"),
             updated_at=str(raw.get("updated_at") or ""),
+            upload_bits_per_second=int(up_raw) if up_raw is not None else None,
+            download_bits_per_second=int(down_raw) if down_raw is not None else None,
+            backend=str(raw.get("backend") or "auto"),
         )
 
 

@@ -403,6 +403,69 @@ class TestEngine(unittest.TestCase):
             self.assertTrue(engine._handle_packet(pkt, 50.0))
             self.assertEqual(len(divert.sent), 1)
 
+    def test_unbound_udp_quic_socket_attribution_and_directional_rate(self):
+        quic_exe = "C:\\Program Files\\Browser\\chrome.exe"
+        conns = [
+            SimpleNamespace(
+                pid=888,
+                type=socket.SOCK_DGRAM,
+                status="NONE",
+                laddr=("0.0.0.0", 55123),
+                raddr=(),
+            )
+        ]
+        table = _ConnectionTable(
+            net_connections_fn=lambda kind="inet": conns,
+            process_factory_fn=lambda pid: SimpleNamespace(exe=lambda: quic_exe, create_time=lambda: 77.0),
+            monotonic_fn=lambda: 50.0,
+        )
+        # UDP flow to any remote IP:443 (QUIC) resolves via local endpoint fallback
+        resolved = table.exe_key_for_flow(
+            17, "192.168.1.10", 55123, "142.250.1.100", 443, now=50.0
+        )
+        self.assertEqual(resolved, canonical_identity_key(quic_exe))
+
+        # Directional download-only policy throttles inbound ("down") and leaves outbound ("up") uncapped
+        with tempfile.TemporaryDirectory() as td:
+            pol = BandwidthPolicy.create(
+                executable_path=quic_exe,
+                display_name="Chrome",
+                limit_value=8,
+                limit_unit="Kbps",
+                direction="inbound",
+            )
+            engine, divert = self._engine({canonical_identity_key(quic_exe): pol}, td, conn_table=table)
+            engine._reload_rules(50.0)
+            key = canonical_identity_key(quic_exe)
+            self.assertIn((key, "down"), engine._buckets)
+            self.assertNotIn((key, "up"), engine._buckets)
+            engine._buckets[(key, "down")].tokens = 0.0
+
+            # Inbound packet over empty bucket -> dropped
+            in_pkt = SimpleNamespace(
+                is_outbound=False,
+                protocol=17,
+                src_addr="142.250.1.100",
+                src_port=443,
+                dst_addr="192.168.1.10",
+                dst_port=55123,
+                raw=b"\x00" * 1200,
+            )
+            self.assertFalse(engine._handle_packet(in_pkt, 50.0))
+
+            # Outbound packet for inbound-only rule -> passed through uncapped
+            out_pkt = SimpleNamespace(
+                is_outbound=True,
+                protocol=17,
+                src_addr="192.168.1.10",
+                src_port=55123,
+                dst_addr="142.250.1.100",
+                dst_port=443,
+                raw=b"\x00" * 1200,
+            )
+            self.assertTrue(engine._handle_packet(out_pkt, 50.0))
+            self.assertEqual(len(divert.sent), 1)
+
 
 class TestProvider(unittest.TestCase):
     def test_probe_unsupported_off_windows(self):

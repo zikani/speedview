@@ -138,6 +138,10 @@ class ApplicationIdentity:
     bandwidth_state: BandwidthPolicyState = BandwidthPolicyState.NONE
     bandwidth_policy_id: Optional[str] = None
     bandwidth_limit_kbps: Optional[int] = None
+    bandwidth_direction: str = ""
+    wfp_blocked: bool = False
+    terminated_connections: int = 0
+    external_rules_overridden: int = 0
     last_error: Optional[str] = None
 
     def __post_init__(self):

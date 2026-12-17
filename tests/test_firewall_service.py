@@ -19,6 +19,7 @@ from speedview.platform.windows.firewall_com_provider import (
     NET_FW_ACTION_ALLOW,
     NET_FW_ACTION_BLOCK,
     NET_FW_PROFILE2_ALL,
+    NET_FW_PROFILE2_DOMAIN,
     NET_FW_PROFILE2_PRIVATE,
     NET_FW_PROFILE2_PUBLIC,
     NET_FW_RULE_DIR_IN,
@@ -26,7 +27,9 @@ from speedview.platform.windows.firewall_com_provider import (
     SPEEDVIEW_FIREWALL_GROUP,
     WindowsFirewallComProvider,
 )
-from speedview.services.firewall_service import FirewallService
+from speedview.platform.windows.network_kill import terminate_executable_connections
+from speedview.platform.windows.wfp_provider import WindowsWfpProvider, build_wfp_filter_uuids
+from speedview.services.firewall_service import FirewallOverrideStore, FirewallService
 from speedview.services.win_ops import InvalidExecutableError
 
 
@@ -89,9 +92,15 @@ class _FakeFwPolicy2:
                 4: True,
             }
         )
+        self.gpo_locked_profiles = set()
 
     def FirewallEnabled(self, profile_bit):
         return bool(self._profiles_enabled.get(profile_bit, False))
+
+    def SetFirewallEnabled(self, profile_bit, enabled):
+        if profile_bit in self.gpo_locked_profiles:
+            return
+        self._profiles_enabled[profile_bit] = bool(enabled)
 
 
 class _FakeShortcut:
@@ -140,6 +149,7 @@ class _ComHub:
         elevated_provider = WindowsFirewallComProvider(
             platform_name="Windows",
             service_check_fn=lambda _svc: self.service_running,
+            service_start_fn=self._start_svc,
             is_admin_fn=lambda: True,
             com_factory=self.dispatch,
         )
@@ -151,14 +161,46 @@ class _ComHub:
                 rule_prefix=p["rule_prefix"],
                 action=p["action"],
             )
-            return {"ok": True, "rules": rules}
+            overridden = []
+            if p.get("override_conflicts"):
+                conflict_action = "Allow" if p["action"] == "Block" else "Block"
+                overridden = elevated_provider.set_external_rules_enabled(
+                    executable_path=p["executable_path"],
+                    action_filter=conflict_action,
+                    enabled=False,
+                )
+            return {
+                "ok": True,
+                "rules": rules,
+                "overridden_rules": overridden,
+                "wfp_filters": 4 if p.get("use_wfp") and p["action"] == "Block" else 0,
+                "terminated_connections": 2 if p.get("kill_connections") and p["action"] == "Block" else 0,
+            }
         if op_name == "firewall_remove":
-            elevated_provider.remove_app_rules((payload or {})["rule_prefix"])
+            p = payload or {}
+            elevated_provider.remove_app_rules(p["rule_prefix"])
+            if p.get("restore_rules"):
+                elevated_provider.set_external_rules_enabled(
+                    executable_path=p.get("executable_path", ""),
+                    enabled=True,
+                    rule_names=p["restore_rules"],
+                )
             return {"ok": True}
         if op_name == "firewall_cleanup":
             removed = elevated_provider.cleanup_all_rules()
             return {"ok": True, "removed": removed}
+        if op_name == "firewall_profile_set":
+            p = payload or {}
+            snap = elevated_provider.set_profile_enabled(p["profile"], bool(p["enabled"]))
+            return {"ok": True, "profiles_enabled": snap.profiles_enabled}
+        if op_name == "firewall_service_start":
+            snap = elevated_provider.start_firewall_service()
+            return {"ok": True, "service_running": snap.service_running}
         raise ValueError(op_name)
+
+    def _start_svc(self, _name):
+        self.service_running = True
+        return True
 
 
 class TestFirewallService(unittest.TestCase):
@@ -456,6 +498,131 @@ class TestFirewallService(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".exe") as tmp:
             with self.assertRaises(ServiceUnavailableError):
                 svc.allow_app(tmp.name, "Tmp")
+
+    def test_firewall_profile_enable_disable_gpo_lock_and_service_recovery(self):
+        hub = _ComHub(admin=False, service_running=False)
+        provider = WindowsFirewallComProvider(
+            platform_name="Windows",
+            service_check_fn=lambda _svc: hub.service_running,
+            service_start_fn=hub._start_svc,
+            is_admin_fn=lambda: hub.admin,
+            elevated_runner=hub.elevated_runner,
+            com_factory=hub.dispatch,
+        )
+        svc = FirewallService(provider=provider, platform_name="Windows", net_connections_fn=lambda kind="inet": [])
+
+        # Service down initially -> recover via start_firewall_service()
+        self.assertFalse(svc.get_firewall_status().service_running)
+        recovered = svc.start_firewall_service()
+        self.assertTrue(recovered.service_running)
+
+        # Disable Private profile via elevated runner + read-back verification
+        snap_off = svc.set_firewall_profile_enabled("Private", False)
+        self.assertFalse(snap_off.profiles_enabled["Private"])
+        self.assertTrue(snap_off.profiles_enabled["Public"])
+
+        # Disable All profiles then re-enable All
+        snap_all_off = svc.set_firewall_profile_enabled("All", False)
+        self.assertEqual(snap_all_off.profiles_enabled, {"Domain": False, "Private": False, "Public": False})
+        snap_all_on = svc.set_firewall_profile_enabled("All", True)
+        self.assertEqual(snap_all_on.profiles_enabled, {"Domain": True, "Private": True, "Public": True})
+
+        # GPO lock prevents change -> AccessDeniedError raised after read-back check
+        hub.policy.gpo_locked_profiles.add(NET_FW_PROFILE2_DOMAIN)
+        with self.assertRaises(AccessDeniedError):
+            svc.set_firewall_profile_enabled("Domain", False)
+
+    def test_aggressive_block_kills_sockets_adds_wfp_overrides_conflicts_and_restores_on_reset(self):
+        app_exe = "C:\\Program Files\\Streamer\\stream.exe"
+        ext_allow = _FakeFwRule(
+            Name="Windows_Auto_Allow_Stream",
+            Grouping="User Apps",
+            Enabled=True,
+            Direction=NET_FW_RULE_DIR_OUT,
+            Action=NET_FW_ACTION_ALLOW,
+            ApplicationName=app_exe,
+        )
+        hub = _ComHub(external_rules=[ext_allow], admin=True)
+
+        class _FakeWfpBackend:
+            def __init__(self):
+                self.blocked = set()
+
+            def block_app(self, exe, _name=""):
+                self.blocked.add(exe)
+                return 4
+
+            def unblock_app(self, exe):
+                return 4 if exe in self.blocked and not self.blocked.remove(exe) else 0
+
+        wfp_backend = _FakeWfpBackend()
+        wfp = WindowsWfpProvider(
+            platform_name="Windows",
+            service_check_fn=lambda _s: True,
+            is_admin_fn=lambda: True,
+            backend=wfp_backend,
+        )
+        provider = WindowsFirewallComProvider(
+            platform_name="Windows",
+            service_check_fn=lambda _s: True,
+            is_admin_fn=lambda: True,
+            com_factory=hub.dispatch,
+        )
+        killed_calls = []
+
+        with tempfile.TemporaryDirectory() as td:
+            svc = FirewallService(
+                provider=provider,
+                platform_name="Windows",
+                path_exists_fn=lambda p: p == app_exe,
+                net_connections_fn=lambda kind="inet": [],
+                wfp_provider=wfp,
+                override_store=FirewallOverrideStore(os.path.join(td, "overrides.json")),
+                conn_killer_fn=lambda p: (killed_calls.append(p) or 3),
+            )
+
+            blocked = svc.block_app(app_exe, "Streamer", aggressive=True)
+            self.assertEqual(blocked.firewall_state, FirewallRuleState.BLOCKED)
+            self.assertEqual(blocked.terminated_connections, 3)
+            self.assertTrue(blocked.wfp_blocked)
+            self.assertEqual(blocked.external_rules_overridden, 1)
+            self.assertFalse(ext_allow.Enabled)
+            self.assertIn(app_exe, wfp_backend.blocked)
+            self.assertEqual(killed_calls, [app_exe])
+
+            # Reset removes SpeedView COM & WFP filters AND re-enables ext_allow
+            reset = svc.remove_app_rule(app_exe)
+            self.assertEqual(reset.firewall_state, FirewallRuleState.UNMANAGED)
+            self.assertTrue(ext_allow.Enabled)
+            self.assertNotIn(app_exe, wfp_backend.blocked)
+
+    def test_terminate_executable_connections_and_wfp_uuids(self):
+        target_exe = "C:\\Apps\\killer.exe"
+        other_exe = "C:\\Apps\\safe.exe"
+        conns = [
+            SimpleNamespace(pid=10, status="ESTABLISHED", laddr=("192.168.1.5", 5001), raddr=("1.1.1.1", 443)),
+            SimpleNamespace(pid=10, status="LISTEN", laddr=("0.0.0.0", 8080), raddr=()),
+            SimpleNamespace(pid=20, status="ESTABLISHED", laddr=("192.168.1.5", 5002), raddr=("8.8.8.8", 443)),
+        ]
+
+        def _proc(pid):
+            return SimpleNamespace(exe=lambda: target_exe if pid == 10 else other_exe)
+
+        deleted = []
+        count = terminate_executable_connections(
+            target_exe,
+            platform_name="Windows",
+            net_connections_fn=lambda kind="tcp4": conns,
+            process_factory=_proc,
+            tcp_row_deleter=lambda lip, lp, rip, rp: (deleted.append((lip, lp, rip, rp)) or True),
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(deleted, [("192.168.1.5", 5001, "1.1.1.1", 443)])
+
+        uuids_a = build_wfp_filter_uuids(target_exe)
+        uuids_b = build_wfp_filter_uuids(target_exe.lower())
+        self.assertEqual(len(uuids_a), 4)
+        self.assertEqual(uuids_a, uuids_b)
 
 
 if __name__ == "__main__":

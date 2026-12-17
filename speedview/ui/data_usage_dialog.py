@@ -1,3 +1,4 @@
+import inspect
 import sys
 from typing import Dict, List, Optional
 
@@ -6,6 +7,7 @@ from PyQt5.QtGui import QKeySequence
 from PyQt5.QtSvg import QSvgWidget
 from PyQt5.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -19,7 +21,10 @@ from PyQt5.QtWidgets import (
 )
 
 from speedview.models.bandwidth_policy import (
+    BANDWIDTH_DIRECTION_BOTH,
+    BANDWIDTH_DIRECTION_INBOUND,
     BANDWIDTH_DIRECTION_LABEL,
+    BANDWIDTH_DIRECTION_OUTBOUND,
     BandwidthPolicy,
     BandwidthValidationError,
     VALID_BANDWIDTH_UNITS,
@@ -153,6 +158,16 @@ class _BandwidthSyncWorker(QThread):
             self.completed.emit(None, [], [], str(exc))
 
 
+def _accepts_kwarg(fn, kw_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kw_name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 class _BandwidthActionWorker(QThread):
     completed = pyqtSignal(str, str, object, str)
 
@@ -164,6 +179,8 @@ class _BandwidthActionWorker(QThread):
         display_name: str,
         limit_value: float = 0.0,
         limit_unit: str = "Mbps",
+        direction: str = "auto",
+        kill_connections: bool = False,
     ):
         super().__init__()
         self.bw_service = bw_service
@@ -172,16 +189,23 @@ class _BandwidthActionWorker(QThread):
         self.display_name = display_name
         self.limit_value = limit_value
         self.limit_unit = limit_unit
+        self.direction = direction
+        self.kill_connections = kill_connections
 
     def run(self):
         try:
             if self.action == "apply":
-                policy = self.bw_service.apply_limit(
-                    executable_path=self.executable_path,
-                    display_name=self.display_name,
-                    limit_value=self.limit_value,
-                    limit_unit=self.limit_unit,
-                )
+                kwargs = {
+                    "executable_path": self.executable_path,
+                    "display_name": self.display_name,
+                    "limit_value": self.limit_value,
+                    "limit_unit": self.limit_unit,
+                }
+                if _accepts_kwarg(self.bw_service.apply_limit, "direction"):
+                    kwargs["direction"] = self.direction
+                if _accepts_kwarg(self.bw_service.apply_limit, "kill_existing_connections"):
+                    kwargs["kill_existing_connections"] = self.kill_connections
+                policy = self.bw_service.apply_limit(**kwargs)
                 self.completed.emit("apply", self.executable_path, policy, "")
             elif self.action == "remove":
                 self.bw_service.remove_limit(self.executable_path)
@@ -246,8 +270,8 @@ class DataUsageDialog(QWidget):
         self.setWindowIcon(get_app_icon())
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, False)
-        self.setFixedSize(540, 660)
-        apply_rounded_mask(self, 0, 0, 540, 660, radius=22)
+        self.setFixedSize(540, 690)
+        apply_rounded_mask(self, 0, 0, 540, 690, radius=22)
         self.setStyleSheet(DATA_USAGE_CONTROL_QSS)
 
         self.layout = QVBoxLayout(self)
@@ -334,14 +358,18 @@ class DataUsageDialog(QWidget):
         # Limit input row
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(6)
-        rate_lbl = QLabel("Upload Max:", self.control_card)
-        rate_lbl.setStyleSheet("color: #CBD5F5; font-size: 11px; font-weight: 600; background: transparent;")
-        ctrl_row.addWidget(rate_lbl)
+        self.direction_combo = QComboBox(self.control_card)
+        self.direction_combo.setObjectName("bwDirectionCombo")
+        self.direction_combo.addItem("Both ↓↑", BANDWIDTH_DIRECTION_BOTH)
+        self.direction_combo.addItem("Upload ↑", BANDWIDTH_DIRECTION_OUTBOUND)
+        self.direction_combo.addItem("Download ↓", BANDWIDTH_DIRECTION_INBOUND)
+        self.direction_combo.setFixedWidth(104)
+        ctrl_row.addWidget(self.direction_combo)
 
         self.limit_input = QLineEdit(self.control_card)
         self.limit_input.setObjectName("bwLimitInput")
         self.limit_input.setPlaceholderText("e.g. 5")
-        self.limit_input.setFixedWidth(90)
+        self.limit_input.setFixedWidth(74)
         ctrl_row.addWidget(self.limit_input)
 
         self.unit_combo = QComboBox(self.control_card)
@@ -349,7 +377,7 @@ class DataUsageDialog(QWidget):
         for unit in VALID_BANDWIDTH_UNITS:
             self.unit_combo.addItem(unit)
         self.unit_combo.setCurrentText("Mbps")
-        self.unit_combo.setFixedWidth(74)
+        self.unit_combo.setFixedWidth(68)
         ctrl_row.addWidget(self.unit_combo)
 
         self.apply_limit_btn = QPushButton("Apply Limit", self.control_card)
@@ -362,6 +390,14 @@ class DataUsageDialog(QWidget):
         self.remove_limit_btn.clicked.connect(self.remove_selected_limit)
         ctrl_row.addWidget(self.remove_limit_btn)
         c_layout.addLayout(ctrl_row)
+
+        self.kill_sockets_checkbox = QCheckBox(
+            "Reset existing active TCP sockets when applying limit",
+            self.control_card,
+        )
+        self.kill_sockets_checkbox.setStyleSheet("color: #CBD5F5; font-size: 10.5px; background: transparent;")
+        self.kill_sockets_checkbox.setChecked(True)
+        c_layout.addWidget(self.kill_sockets_checkbox)
 
         # Capability / last result line
         self.operation_result_label = QLabel(self._capability.reason, self.control_card)
@@ -384,7 +420,7 @@ class DataUsageDialog(QWidget):
     def sync_bandwidth_state(self):
         if self._closing or self._busy:
             return
-        self._set_busy(True, "Probing Windows QoS capabilities and reconciling saved policies...")
+        self._set_busy(True, "Probing Windows QoS & WinDivert capabilities and reconciling saved policies...")
         worker = _BandwidthSyncWorker(self.bandwidth_service, self.firewall_service)
         worker.completed.connect(self._on_sync_completed)
         self._sync_worker = worker
@@ -397,15 +433,29 @@ class DataUsageDialog(QWidget):
     def _update_capability_labels(self):
         label = self._direction_label()
         self.direction_badge.setText(f"{label} Only" if label == BANDWIDTH_DIRECTION_LABEL else label)
-        if getattr(self._capability, "inbound_supported", False):
+        inbound_ok = bool(getattr(self._capability, "inbound_supported", False))
+        if hasattr(self, "direction_combo"):
+            prev = self.direction_combo.currentData()
+            self.direction_combo.blockSignals(True)
+            self.direction_combo.clear()
+            if inbound_ok:
+                self.direction_combo.addItem("Both ↓↑", BANDWIDTH_DIRECTION_BOTH)
+                self.direction_combo.addItem("Download ↓", BANDWIDTH_DIRECTION_INBOUND)
+            self.direction_combo.addItem("Upload ↑", BANDWIDTH_DIRECTION_OUTBOUND)
+            idx = self.direction_combo.findData(prev)
+            if idx >= 0:
+                self.direction_combo.setCurrentIndex(idx)
+            self.direction_combo.blockSignals(False)
+
+        if inbound_ok:
             self.disclaimer_label.setText(
                 "Estimated usage above is separate from throttling. Limits use the elevated "
-                "WinDivert engine in both directions (unattributed flows fail open)."
+                "WinDivert engine across TCP & UDP/QUIC (unattributed flows fail open)."
             )
         else:
             self.disclaimer_label.setText(
                 "Estimated usage above is separate from OS throttling. Download / inbound limiting "
-                "is unsupported without a kernel driver."
+                "requires the WinDivert driver; fallback uses Upload / Outbound Windows Policy QoS."
             )
 
     def _on_sync_completed(self, capability, policies, discovered, error_msg: str):
@@ -548,6 +598,10 @@ class DataUsageDialog(QWidget):
                     f"{int(pol.limit_value)}" if float(pol.limit_value).is_integer() else f"{pol.limit_value}"
                 )
                 self.unit_combo.setCurrentText(pol.limit_unit)
+                if hasattr(self, "direction_combo"):
+                    d_idx = self.direction_combo.findData(getattr(pol, "direction", BANDWIDTH_DIRECTION_BOTH))
+                    if d_idx >= 0:
+                        self.direction_combo.setCurrentIndex(d_idx)
             elif not self.limit_input.text().strip():
                 self.limit_input.setText("")
         self._update_selected_app_details()
@@ -641,16 +695,27 @@ class DataUsageDialog(QWidget):
             self._set_busy(False, str(exc), is_error=True)
             return
 
+        selected_dir = (
+            self.direction_combo.currentData()
+            if hasattr(self, "direction_combo")
+            else ("both" if getattr(self._capability, "inbound_supported", False) else BANDWIDTH_DIRECTION_OUTBOUND)
+        ) or BANDWIDTH_DIRECTION_OUTBOUND
+        kill_conns = bool(
+            self.kill_sockets_checkbox.isChecked() if hasattr(self, "kill_sockets_checkbox") else False
+        )
         formatted = format_bandwidth_limit(limit_kbps, norm_val, norm_unit)
         direction_note = (
-            "This throttles BOTH download and upload traffic via the WinDivert engine."
-            if getattr(self._capability, "inbound_supported", False)
-            else "Download / inbound speed is NOT throttled."
+            f"Direction: {selected_dir}. "
+            + (
+                "Enforced via the elevated WinDivert engine."
+                if getattr(self._capability, "inbound_supported", False)
+                else "Download / inbound speed is NOT throttled."
+            )
         )
         reply = QMessageBox.question(
             self,
             "Confirm Bandwidth Limit",
-            f"Apply a {self._direction_label()} limit of {formatted} to:\n"
+            f"Apply a {selected_dir} limit of {formatted} to:\n"
             f"{entry['display_name']}\n({entry['executable_path']})\n\n"
             f"{direction_note} Administrator approval may be requested.",
             QMessageBox.Yes | QMessageBox.No,
@@ -660,7 +725,7 @@ class DataUsageDialog(QWidget):
             self._set_busy(False, "Bandwidth limit change cancelled.", is_error=False)
             return
 
-        self._set_busy(True, f"Applying {formatted} {self._direction_label()} policy to {entry['display_name']}...")
+        self._set_busy(True, f"Applying {formatted} ({selected_dir}) policy to {entry['display_name']}...")
         worker = _BandwidthActionWorker(
             bw_service=self.bandwidth_service,
             action="apply",
@@ -668,6 +733,8 @@ class DataUsageDialog(QWidget):
             display_name=entry["display_name"],
             limit_value=norm_val,
             limit_unit=norm_unit,
+            direction=selected_dir,
+            kill_connections=kill_conns,
         )
         worker.completed.connect(self._on_action_completed)
         self._action_worker = worker

@@ -4,8 +4,9 @@ import os
 import platform
 from typing import Any, Callable, Dict, List, Optional
 
-from speedview.models.firewall_app import canonical_identity_key
+from speedview.models.firewall_app import canonical_identity_key, canonicalize_executable_path
 from speedview.platform.windows.com_runtime import (
+    AccessDeniedError,
     ServiceUnavailableError,
     WindowsProviderError,
     check_windows_service_running,
@@ -13,6 +14,7 @@ from speedview.platform.windows.com_runtime import (
     is_admin,
     map_com_exception,
     run_elevated_provider_op,
+    start_windows_service,
 )
 
 
@@ -25,6 +27,12 @@ NET_FW_PROFILE2_DOMAIN = 1
 NET_FW_PROFILE2_PRIVATE = 2
 NET_FW_PROFILE2_PUBLIC = 4
 NET_FW_PROFILE2_ALL = 0x7FFFFFFF
+
+_PROFILE_BIT_BY_NAME = {
+    "domain": NET_FW_PROFILE2_DOMAIN,
+    "private": NET_FW_PROFILE2_PRIVATE,
+    "public": NET_FW_PROFILE2_PUBLIC,
+}
 
 NET_FW_RULE_DIR_IN = 1
 NET_FW_RULE_DIR_OUT = 2
@@ -53,12 +61,14 @@ class WindowsFirewallComProvider:
         self,
         platform_name: Optional[str] = None,
         service_check_fn: Optional[Callable[[str], Optional[bool]]] = None,
+        service_start_fn: Optional[Callable[[str], bool]] = None,
         is_admin_fn: Optional[Callable[[], bool]] = None,
         elevated_runner: Optional[Callable[..., Dict[str, Any]]] = None,
         com_factory: Optional[Callable[[str], Any]] = None,
     ):
         self._platform = platform_name or platform.system()
         self._service_check_fn = service_check_fn or check_windows_service_running
+        self._service_start_fn = service_start_fn or start_windows_service
         self._is_admin_fn = is_admin_fn or is_admin
         self._elevated_runner = elevated_runner or run_elevated_provider_op
         self._com_factory = com_factory
@@ -86,6 +96,35 @@ class WindowsFirewallComProvider:
             return False
         running = self._service_check_fn("MpsSvc")
         return bool(running) if running is not None else True
+
+    @staticmethod
+    def _write_com_profile_enabled(policy: Any, profile_bit: int, enabled: bool) -> None:
+        setter = getattr(policy, "SetFirewallEnabled", None)
+        if callable(setter):
+            setter(int(profile_bit), bool(enabled))
+            return
+        oleobj = getattr(policy, "_oleobj_", None)
+        if oleobj is not None:
+            import pythoncom  # type: ignore
+
+            dispid = oleobj.GetIDsOfNames("FirewallEnabled")
+            oleobj.Invoke(dispid, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, int(profile_bit), bool(enabled))
+            return
+        raise WindowsProviderError("INetFwPolicy2 object does not expose FirewallEnabled property setter.")
+
+    @staticmethod
+    def _resolve_target_profiles(profile: str) -> List[tuple]:
+        norm = str(profile or "").strip().lower()
+        if norm in ("all", "*"):
+            return [
+                (NET_FW_PROFILE2_DOMAIN, "Domain"),
+                (NET_FW_PROFILE2_PRIVATE, "Private"),
+                (NET_FW_PROFILE2_PUBLIC, "Public"),
+            ]
+        if norm in _PROFILE_BIT_BY_NAME:
+            bit = _PROFILE_BIT_BY_NAME[norm]
+            return [(bit, norm.capitalize())]
+        raise ValueError(f"Unsupported Windows Firewall profile: {profile!r}. Use Domain, Private, Public, or All.")
 
     def get_firewall_status(self) -> FirewallStatusSnapshot:
         """Inspect MpsSvc and active INetFwPolicy2 profile states cleanly."""
@@ -124,6 +163,12 @@ class WindowsFirewallComProvider:
                 enabled_active = [name for name in active_names if enabled_map.get(name)]
                 if active_names and not enabled_active:
                     summary = f"Active profile(s): {active_txt} (Windows Firewall disabled for active profile by system/GPO)."
+                elif enabled_active and len(enabled_active) < len(active_names):
+                    disabled_active = [name for name in active_names if not enabled_map.get(name)]
+                    summary = (
+                        f"Active profile(s): {active_txt} "
+                        f"({', '.join(disabled_active)} disabled)."
+                    )
                 else:
                     summary = f"Windows Defender Firewall active ({active_txt} profile)."
                 return FirewallStatusSnapshot(
@@ -134,6 +179,124 @@ class WindowsFirewallComProvider:
                 )
         except Exception as exc:
             raise map_com_exception(exc, "Querying Windows Firewall policy state") from exc
+
+    def start_firewall_service(self) -> FirewallStatusSnapshot:
+        """Start BFE and MpsSvc if Windows Defender Firewall service is stopped, then verify."""
+        if not self.is_windows:
+            raise ServiceUnavailableError("Windows Defender Firewall management requires Windows.")
+        if not self._is_admin_fn():
+            self._elevated_runner("firewall_service_start", {})
+            snap = self.get_firewall_status()
+            if not snap.service_running:
+                raise ServiceUnavailableError("Windows Defender Firewall service (MpsSvc) did not start.")
+            return snap
+
+        self._service_start_fn("BFE")
+        started = self._service_start_fn("MpsSvc")
+        snap = self.get_firewall_status()
+        if not started and not snap.service_running:
+            raise ServiceUnavailableError("Windows Defender Firewall service (MpsSvc) did not start.")
+        return snap
+
+    def set_profile_enabled(self, profile: str, enabled: bool) -> FirewallStatusSnapshot:
+        """Enable or disable Windows Defender Firewall for Domain/Private/Public/All profiles via COM + read-back."""
+        targets = self._resolve_target_profiles(profile)
+        desired = bool(enabled)
+        if not self.is_windows:
+            raise ServiceUnavailableError("Windows Defender Firewall requires Windows.")
+        if not self._check_service_running():
+            raise ServiceUnavailableError("Windows Defender Firewall service (MpsSvc) is not running.")
+
+        if not self._is_admin_fn():
+            self._elevated_runner(
+                "firewall_profile_set",
+                {"profile": profile, "enabled": desired},
+            )
+        else:
+            try:
+                with self._use_com_apartment():
+                    policy = self._dispatch_com("HNetCfg.FwPolicy2")
+                    for bit, _label in targets:
+                        self._write_com_profile_enabled(policy, bit, desired)
+            except Exception as exc:
+                raise map_com_exception(exc, f"Setting Windows Firewall profile ({profile}={desired})") from exc
+
+        snap = self.get_firewall_status()
+        if not snap.service_running:
+            raise ServiceUnavailableError("Windows Defender Firewall service (MpsSvc) is not running.")
+        for _bit, label in targets:
+            actual = snap.profiles_enabled.get(label)
+            if actual is not desired:
+                state_txt = "enabled" if desired else "disabled"
+                raise AccessDeniedError(
+                    f"Windows Firewall profile '{label}' could not be {state_txt} "
+                    "(Group Policy or Windows Security Tamper Protection may lock it)."
+                )
+        return snap
+
+    def set_external_rules_enabled(
+        self,
+        executable_path: str,
+        action_filter: Optional[str] = None,
+        enabled: bool = False,
+        rule_names: Optional[List[str]] = None,
+    ) -> List[str]:
+        """Enable or disable non-SpeedView Windows Firewall rules matching `executable_path` (or explicit `rule_names`)."""
+        if not self.is_windows:
+            raise ServiceUnavailableError("Windows Defender Firewall requires Windows.")
+        if not self._check_service_running():
+            raise ServiceUnavailableError("Windows Defender Firewall service (MpsSvc) is not running.")
+
+        canon = canonicalize_executable_path(executable_path) if executable_path else None
+        target_key = canonical_identity_key(canon) if canon else None
+        if not target_key and not rule_names:
+            return []
+
+        if not self._is_admin_fn():
+            resp = self._elevated_runner(
+                "firewall_external_toggle",
+                {
+                    "executable_path": canon or "",
+                    "action_filter": action_filter,
+                    "enabled": bool(enabled),
+                    "rule_names": list(rule_names or []),
+                },
+            )
+            return list(resp.get("modified") or [])
+
+        desired_action = str(action_filter or "").strip().lower()
+        name_set = {str(n) for n in (rule_names or []) if n}
+        modified: List[str] = []
+
+        try:
+            with self._use_com_apartment():
+                policy = self._dispatch_com("HNetCfg.FwPolicy2")
+                for rule in policy.Rules:
+                    rname = str(getattr(rule, "Name", "") or "")
+                    rgroup = str(getattr(rule, "Grouping", "") or "")
+                    if rgroup == SPEEDVIEW_FIREWALL_GROUP or rname.startswith("SpeedView_App_"):
+                        continue
+
+                    if name_set:
+                        if rname not in name_set:
+                            continue
+                    else:
+                        prog_canon = canonicalize_executable_path(getattr(rule, "ApplicationName", ""))
+                        if not prog_canon or canonical_identity_key(prog_canon) != target_key:
+                            continue
+                        if desired_action:
+                            raw_act = getattr(rule, "Action", None)
+                            act_norm = "allow" if raw_act in (NET_FW_ACTION_ALLOW, "Allow", "1", 1) else "block"
+                            if act_norm != desired_action:
+                                continue
+
+                    if bool(getattr(rule, "Enabled", False)) != bool(enabled):
+                        rule.Enabled = bool(enabled)
+                        modified.append(rname)
+        except Exception as exc:
+            raise map_com_exception(exc, "Updating external Windows Firewall rules") from exc
+
+        return modified
 
     @staticmethod
     def _serialize_com_rule(rule: Any) -> dict:
@@ -375,6 +538,100 @@ class WindowsFirewallComProvider:
         except Exception as exc:
             raise map_com_exception(exc, "Cleaning up SpeedView Firewall rules") from exc
         return removed
+
+    def apply_app_policy_extended(
+        self,
+        executable_path: str,
+        display_name: str,
+        rule_prefix: str,
+        action: str,
+        override_conflicts: bool = False,
+        kill_connections: bool = False,
+        use_wfp: bool = False,
+        wfp_provider: Any = None,
+        conn_killer_fn: Optional[Callable[[str], int]] = None,
+    ) -> dict:
+        """Apply COM rules plus optional conflict override, WFP block, and active TCP socket termination."""
+        if action not in ("Allow", "Block"):
+            raise ValueError(f"Unsupported firewall rule action: {action!r}")
+        if not self.is_windows:
+            raise ServiceUnavailableError("Windows Defender Firewall requires Windows.")
+        if not self._check_service_running():
+            raise ServiceUnavailableError("Windows Defender Firewall service (MpsSvc) is not running.")
+
+        if not self._is_admin_fn():
+            resp = self._elevated_runner(
+                "firewall_upsert",
+                {
+                    "executable_path": executable_path,
+                    "display_name": display_name,
+                    "rule_prefix": rule_prefix,
+                    "action": action,
+                    "override_conflicts": bool(override_conflicts),
+                    "kill_connections": bool(kill_connections),
+                    "use_wfp": bool(use_wfp),
+                },
+            )
+            rules = self._verify_rules_readback(
+                rule_prefix=rule_prefix,
+                expected_exe=executable_path,
+                expected_action=action,
+                expect_present=True,
+            )
+            return {
+                "rules": rules,
+                "overridden_rules": list(resp.get("overridden_rules") or []),
+                "wfp_filters": int(resp.get("wfp_filters") or 0),
+                "terminated_connections": int(resp.get("terminated_connections") or 0),
+            }
+
+        rules = self.upsert_app_rules(
+            executable_path=executable_path,
+            display_name=display_name,
+            rule_prefix=rule_prefix,
+            action=action,
+        )
+        overridden: List[str] = []
+        if override_conflicts:
+            conflict_action = "Allow" if action == "Block" else "Block"
+            overridden = self.set_external_rules_enabled(
+                executable_path=executable_path,
+                action_filter=conflict_action,
+                enabled=False,
+            )
+
+        wfp_count = 0
+        if use_wfp:
+            from speedview.platform.windows.wfp_provider import WindowsWfpProvider
+
+            wfp = wfp_provider or WindowsWfpProvider(
+                platform_name=self._platform,
+                is_admin_fn=self._is_admin_fn,
+            )
+            try:
+                if action == "Block" and wfp.is_available():
+                    wfp_count = int(wfp.block_app(executable_path, display_name))
+                elif action == "Allow" and wfp.is_available():
+                    wfp.unblock_app(executable_path)
+            except Exception as exc:
+                logger.warning("WFP enforcement skipped for %s: %s", executable_path, exc)
+
+        killed = 0
+        if kill_connections and action == "Block":
+            from speedview.platform.windows.network_kill import terminate_executable_connections
+
+            killer = conn_killer_fn or (lambda p: terminate_executable_connections(p, platform_name=self._platform))
+            try:
+                killed = int(killer(executable_path))
+            except Exception as exc:
+                logger.warning("Active socket termination error for %s: %s", executable_path, exc)
+
+        return {
+            "rules": rules,
+            "overridden_rules": overridden,
+            "wfp_filters": wfp_count,
+            "terminated_connections": killed,
+        }
 
     def discover_installed_apps(self) -> List[dict]:
         """Discover Windows Start Menu shortcuts (via WScript.Shell COM) and Uninstall registry entries (via winreg)."""

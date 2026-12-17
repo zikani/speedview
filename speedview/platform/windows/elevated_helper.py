@@ -5,7 +5,9 @@ from typing import Any, Dict
 
 from speedview.platform.windows.com_runtime import WindowsProviderError
 from speedview.platform.windows.firewall_com_provider import WindowsFirewallComProvider
+from speedview.platform.windows.network_kill import terminate_executable_connections
 from speedview.platform.windows.qos_provider import WindowsQosProvider
+from speedview.platform.windows.wfp_provider import WindowsWfpProvider
 from speedview.services.win_ops import validate_existing_executable
 
 
@@ -19,7 +21,7 @@ def _write_result(out_path: str, data: Dict[str, Any]) -> None:
 
 
 def execute_elevated_request(req: Dict[str, Any]) -> Dict[str, Any]:
-    """Dispatch strictly allowlisted Windows COM/WMI mutations inside an elevated process."""
+    """Dispatch strictly allowlisted Windows COM/WMI/WFP mutations inside an elevated process."""
     op = str(req.get("op") or "")
     payload = req.get("payload") or {}
     if not isinstance(payload, dict):
@@ -27,24 +29,138 @@ def execute_elevated_request(req: Dict[str, Any]) -> Dict[str, Any]:
 
     if op == "firewall_upsert":
         exe = validate_existing_executable(payload.get("executable_path"))
-        rules = WindowsFirewallComProvider().upsert_app_rules(
+        action = str(payload.get("action") or "")
+        display_name = str(payload.get("display_name") or "")
+        fw = WindowsFirewallComProvider()
+        rules = fw.upsert_app_rules(
             executable_path=exe,
-            display_name=str(payload.get("display_name") or ""),
+            display_name=display_name,
             rule_prefix=str(payload.get("rule_prefix") or ""),
-            action=str(payload.get("action") or ""),
+            action=action,
         )
-        return {"ok": True, "rules": rules}
+
+        overridden: list = []
+        if payload.get("override_conflicts"):
+            conflict_action = "Allow" if action == "Block" else "Block"
+            overridden = fw.set_external_rules_enabled(
+                executable_path=exe,
+                action_filter=conflict_action,
+                enabled=False,
+            )
+
+        wfp_count = 0
+        if payload.get("use_wfp"):
+            wfp = WindowsWfpProvider()
+            if action == "Block":
+                wfp_count = wfp.block_app(exe, display_name)
+            elif action == "Allow":
+                wfp.unblock_app(exe)
+
+        killed = 0
+        if payload.get("kill_connections") and action == "Block":
+            killed = terminate_executable_connections(exe)
+
+        return {
+            "ok": True,
+            "rules": rules,
+            "overridden_rules": overridden,
+            "wfp_filters": wfp_count,
+            "terminated_connections": killed,
+        }
 
     if op == "firewall_remove":
         prefix = str(payload.get("rule_prefix") or "")
         if not prefix.startswith("SpeedView_App_"):
             raise ValueError("Refusing to remove non-SpeedView firewall rule prefix.")
-        WindowsFirewallComProvider().remove_app_rules(prefix)
+        fw = WindowsFirewallComProvider()
+        fw.remove_app_rules(prefix)
+
+        raw_exe = payload.get("executable_path")
+        if raw_exe:
+            try:
+                exe = validate_existing_executable(raw_exe)
+            except Exception:
+                exe = ""
+            if exe:
+                try:
+                    WindowsWfpProvider().unblock_app(exe)
+                except Exception:
+                    pass
+                restore_names = payload.get("restore_rules") or []
+                if isinstance(restore_names, list) and restore_names:
+                    fw.set_external_rules_enabled(
+                        executable_path=exe,
+                        enabled=True,
+                        rule_names=[str(r) for r in restore_names if r],
+                    )
         return {"ok": True}
 
     if op == "firewall_cleanup":
-        removed = WindowsFirewallComProvider().cleanup_all_rules()
+        fw = WindowsFirewallComProvider()
+        removed = fw.cleanup_all_rules()
+        for item in payload.get("restore_entries") or []:
+            if not isinstance(item, dict):
+                continue
+            exe = str(item.get("executable_path") or "")
+            restore_names = item.get("rule_names") or []
+            if exe:
+                try:
+                    WindowsWfpProvider().unblock_app(exe)
+                except Exception:
+                    pass
+                if isinstance(restore_names, list) and restore_names:
+                    try:
+                        fw.set_external_rules_enabled(
+                            executable_path=exe,
+                            enabled=True,
+                            rule_names=[str(r) for r in restore_names if r],
+                        )
+                    except Exception:
+                        pass
         return {"ok": True, "removed": removed}
+
+    if op == "firewall_profile_set":
+        profile = str(payload.get("profile") or "")
+        if profile.strip().lower() not in ("domain", "private", "public", "all", "*"):
+            raise ValueError(f"Invalid firewall profile target: {profile!r}")
+        enabled = bool(payload.get("enabled"))
+        snap = WindowsFirewallComProvider().set_profile_enabled(profile, enabled)
+        return {
+            "ok": True,
+            "service_running": snap.service_running,
+            "active_profiles": snap.active_profiles,
+            "profiles_enabled": snap.profiles_enabled,
+            "summary": snap.summary,
+        }
+
+    if op == "firewall_service_start":
+        snap = WindowsFirewallComProvider().start_firewall_service()
+        return {
+            "ok": True,
+            "service_running": snap.service_running,
+            "active_profiles": snap.active_profiles,
+            "profiles_enabled": snap.profiles_enabled,
+            "summary": snap.summary,
+        }
+
+    if op == "firewall_external_toggle":
+        raw_exe = payload.get("executable_path")
+        exe = validate_existing_executable(raw_exe) if raw_exe else ""
+        action_filter = payload.get("action_filter")
+        enabled = bool(payload.get("enabled"))
+        rule_names = [str(r) for r in (payload.get("rule_names") or []) if r]
+        modified = WindowsFirewallComProvider().set_external_rules_enabled(
+            executable_path=exe,
+            action_filter=str(action_filter) if action_filter else None,
+            enabled=enabled,
+            rule_names=rule_names or None,
+        )
+        return {"ok": True, "modified": modified}
+
+    if op == "terminate_app_connections":
+        exe = validate_existing_executable(payload.get("executable_path"))
+        killed = terminate_executable_connections(exe)
+        return {"ok": True, "terminated": killed}
 
     if op == "qos_upsert":
         exe = validate_existing_executable(payload.get("executable_path"))

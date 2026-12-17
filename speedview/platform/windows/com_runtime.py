@@ -110,6 +110,79 @@ def check_windows_service_running(service_name: str) -> Optional[bool]:
         advapi32.CloseServiceHandle(scm)
 
 
+def start_windows_service(service_name: str, timeout: float = 8.0) -> bool:
+    """Attempt to start a Windows service via Win32 advapi32 SCM (requires elevation)."""
+    if not is_windows():
+        return False
+
+    SC_MANAGER_CONNECT = 0x0001
+    SERVICE_QUERY_STATUS = 0x0004
+    SERVICE_START = 0x0010
+    SERVICE_RUNNING = 0x00000004
+    ERROR_SERVICE_ALREADY_RUNNING = 1056
+
+    class SERVICE_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("dwServiceType", ctypes.c_ulong),
+            ("dwCurrentState", ctypes.c_ulong),
+            ("dwControlsAccepted", ctypes.c_ulong),
+            ("dwWin32ExitCode", ctypes.c_ulong),
+            ("dwServiceSpecificExitCode", ctypes.c_ulong),
+            ("dwCheckPoint", ctypes.c_ulong),
+            ("dwWaitHint", ctypes.c_ulong),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    handle_type = ctypes.c_void_p
+    advapi32.OpenSCManagerW.restype = handle_type
+    advapi32.OpenSCManagerW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
+    advapi32.OpenServiceW.restype = handle_type
+    advapi32.OpenServiceW.argtypes = [handle_type, ctypes.c_wchar_p, ctypes.c_ulong]
+    advapi32.StartServiceW.restype = ctypes.c_long
+    advapi32.StartServiceW.argtypes = [handle_type, ctypes.c_ulong, ctypes.c_void_p]
+    advapi32.QueryServiceStatus.restype = ctypes.c_long
+    advapi32.QueryServiceStatus.argtypes = [handle_type, ctypes.c_void_p]
+    advapi32.CloseServiceHandle.restype = ctypes.c_long
+    advapi32.CloseServiceHandle.argtypes = [handle_type]
+
+    scm = advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+    if not scm:
+        err = ctypes.get_last_error()
+        if err == HRESULT_WIN32_ACCESS_DENIED:
+            raise AccessDeniedError("Opening Windows Service Control Manager requires Administrator privileges.", hresult=err)
+        raise ServiceUnavailableError(f"Unable to open Service Control Manager (WinError {err}).", hresult=err)
+
+    svc = None
+    try:
+        svc = advapi32.OpenServiceW(scm, service_name, SERVICE_START | SERVICE_QUERY_STATUS)
+        if not svc:
+            err = ctypes.get_last_error()
+            if err == HRESULT_WIN32_ACCESS_DENIED:
+                raise AccessDeniedError(f"Starting Windows service '{service_name}' requires Administrator privileges.", hresult=err)
+            raise ServiceUnavailableError(f"Windows service '{service_name}' could not be opened (WinError {err}).", hresult=err)
+
+        if not advapi32.StartServiceW(svc, 0, None):
+            err = ctypes.get_last_error()
+            if err != ERROR_SERVICE_ALREADY_RUNNING:
+                if err == HRESULT_WIN32_ACCESS_DENIED:
+                    raise AccessDeniedError(f"Access denied starting Windows service '{service_name}'.", hresult=err)
+                raise ServiceUnavailableError(f"Failed to start Windows service '{service_name}' (WinError {err}).", hresult=err)
+
+        import time
+
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        status = SERVICE_STATUS()
+        while time.monotonic() < deadline:
+            if advapi32.QueryServiceStatus(svc, ctypes.byref(status)) and status.dwCurrentState == SERVICE_RUNNING:
+                return True
+            time.sleep(0.25)
+        return False
+    finally:
+        if svc:
+            advapi32.CloseServiceHandle(svc)
+        advapi32.CloseServiceHandle(scm)
+
+
 def extract_com_hresult(exc: Exception) -> Optional[int]:
     """Extract numeric HRESULT from pywintypes.com_error or OSError when present."""
     if hasattr(exc, "hresult") and isinstance(getattr(exc, "hresult"), int):

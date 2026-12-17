@@ -10,6 +10,7 @@ engine hot-reloads them about once per second, so the JSON store remains the
 single source of truth shared with the GUI process.
 """
 
+import ipaddress
 import json
 import logging
 import os
@@ -51,6 +52,10 @@ def _protocol_number(packet: Any) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+_ANY_IPV4 = str(ipaddress.IPv4Address(0))
+_ANY_IPV6 = str(ipaddress.IPv6Address(0))
 
 
 def _norm_ip(raw: Any) -> str:
@@ -100,6 +105,7 @@ class _ConnectionTable:
         self._process_factory_fn = process_factory_fn or psutil.Process
         self._monotonic = monotonic_fn
         self._map: Dict[Tuple[int, str, int, str, int], int] = {}
+        self._udp_local_map: Dict[Tuple[str, int], int] = {}
         # pid -> (exe_key, create_time, canon_path, cached_at)
         self._pid_exe: Dict[int, Tuple[str, Optional[float], str, float]] = {}
         self._built_at = 0.0
@@ -124,6 +130,7 @@ class _ConnectionTable:
 
     def _rebuild(self, now: float) -> None:
         new_map: Dict[Tuple[int, str, int, str, int], int] = {}
+        new_udp_local: Dict[Tuple[str, int], int] = {}
         try:
             conns = self._net_connections_fn(kind="inet")
             if conns is None:
@@ -147,22 +154,32 @@ class _ConnectionTable:
                     continue
                 laddr = getattr(conn, "laddr", None)
                 raddr = getattr(conn, "raddr", None)
-                if not laddr or not raddr:
+                if not laddr:
                     continue
                 lip = _norm_ip(laddr[0])
-                rip = _norm_ip(raddr[0])
                 lport = int(laddr[1])
+                if not lip or not lport:
+                    continue
+                if not raddr:
+                    # Unconnected UDP sockets (e.g. QUIC / HTTP3 / WebRTC) often report no raddr
+                    if proto == PROTOCOL_UDP:
+                        new_udp_local[(lip, lport)] = int(pid)
+                    continue
+                rip = _norm_ip(raddr[0])
                 rport = int(raddr[1])
-                if not lip or not rip or not lport or not rport:
+                if not rip or not rport:
+                    if proto == PROTOCOL_UDP:
+                        new_udp_local[(lip, lport)] = int(pid)
                     continue
                 new_map[(proto, lip, lport, rip, rport)] = int(pid)
             except Exception:
                 continue
 
         self._map = new_map
+        self._udp_local_map = new_udp_local
         self._built_at = now
 
-        active_pids = set(new_map.values())
+        active_pids = set(new_map.values()) | set(new_udp_local.values())
         for pid in list(self._pid_exe.keys()):
             if pid not in active_pids:
                 # Never retain PID mappings past active socket lifetime + short check,
@@ -253,6 +270,12 @@ class _ConnectionTable:
             return None, "non_inet_or_invalid"
 
         pid = self._map.get((proto, lip, lport, rip, rport))
+        if pid is None and proto == PROTOCOL_UDP:
+            pid = (
+                self._udp_local_map.get((lip, lport))
+                or self._udp_local_map.get((_ANY_IPV4, lport))
+                or self._udp_local_map.get((_ANY_IPV6, lport))
+            )
         if pid is None:
             return None, "unknown_flow"
         return self._exe_key_for_pid(pid, now)
@@ -298,7 +321,8 @@ class WindivertEngine:
 
         self._divert: Any = None
         self._divert_retry_at = 0.0
-        self._rules: Dict[str, int] = {}  # exe_key -> bytes_per_sec
+        self._rules: Dict[str, int] = {}  # exe_key -> max bytes_per_sec
+        self._direction_rules: Dict[str, Dict[str, int]] = {}  # exe_key -> {"down": Bps, "up": Bps}
         self._policies: Dict[str, Any] = {}
         self._buckets: Dict[Tuple[str, str], TokenBucket] = {}
         self._stats = {
@@ -316,6 +340,27 @@ class WindivertEngine:
 
     # -- rule management -------------------------------------------------
 
+    @staticmethod
+    def _policy_direction_bytes(pol: Any) -> Tuple[int, int]:
+        """Return (down_bytes_per_sec, up_bytes_per_sec) with 0 meaning unthrottled."""
+        if not getattr(pol, "enabled", True):
+            return 0, 0
+        if hasattr(pol, "effective_rates_bps"):
+            down_bits, up_bits = pol.effective_rates_bps()
+            down_bytes = max(1, int(down_bits) // 8) if down_bits > 0 else 0
+            up_bytes = max(1, int(up_bits) // 8) if up_bits > 0 else 0
+            return down_bytes, up_bytes
+        bits = int(getattr(pol, "bits_per_second", 0) or 0)
+        if bits <= 0:
+            return 0, 0
+        bps = max(1, bits // 8)
+        direction = str(getattr(pol, "direction", "both") or "both").lower()
+        if direction == "outbound":
+            return 0, bps
+        if direction == "inbound":
+            return bps, 0
+        return bps, bps
+
     def _reload_rules(self, now: float) -> None:
         try:
             policies = self.store.load() or {}
@@ -324,18 +369,32 @@ class WindivertEngine:
             return
 
         self._policies = dict(policies)
-        self._rules = {
-            key: max(1, int(pol.bits_per_second) // 8)
-            for key, pol in policies.items()
-            if getattr(pol, "enabled", True) and int(getattr(pol, "bits_per_second", 0) or 0) > 0
-        }
+        new_rules: Dict[str, int] = {}
+        new_dir_rules: Dict[str, Dict[str, int]] = {}
+        desired = set()
 
-        desired = {(key, direction) for key in self._rules for direction in ("up", "down")}
+        for key, pol in policies.items():
+            down_bps, up_bps = self._policy_direction_bytes(pol)
+            if down_bps <= 0 and up_bps <= 0:
+                continue
+            new_rules[key] = max(down_bps, up_bps)
+            new_dir_rules[key] = {"down": down_bps, "up": up_bps}
+            if down_bps > 0:
+                desired.add((key, "down"))
+            if up_bps > 0:
+                desired.add((key, "up"))
+
+        self._rules = new_rules
+        self._direction_rules = new_dir_rules
+
         for bucket_key in list(self._buckets.keys()):
             if bucket_key not in desired:
                 del self._buckets[bucket_key]
-        for key, bps in self._rules.items():
+        for key, dir_map in self._direction_rules.items():
             for direction in ("up", "down"):
+                bps = dir_map.get(direction, 0)
+                if bps <= 0:
+                    continue
                 bucket_key = (key, direction)
                 bucket = self._buckets.get(bucket_key)
                 if bucket is None or int(bucket.bytes_per_sec) != int(bps):
@@ -409,7 +468,12 @@ class WindivertEngine:
                 self._divert.send(packet, recalculate_checksum=False)
                 return True
 
-            bps = self._rules.get(exe_key)
+            dir_caps = self._direction_rules.get(exe_key)
+            if not dir_caps:
+                self._divert.send(packet, recalculate_checksum=False)
+                return True
+
+            bps = dir_caps.get(direction, 0)
             if not bps:
                 self._divert.send(packet, recalculate_checksum=False)
                 return True
@@ -468,6 +532,21 @@ class WindivertEngine:
         self._sync_conn_stats()
         degraded_reason = self._degraded_reason()
         effective = "degraded" if status == "running" and degraded_reason else status
+        rules_out = []
+        for key, pol in self._policies.items():
+            down_bps, up_bps = self._policy_direction_bytes(pol)
+            rules_out.append(
+                {
+                    "key": key,
+                    "executable_path": getattr(pol, "executable_path", ""),
+                    "display_name": getattr(pol, "display_name", ""),
+                    "direction": getattr(pol, "direction", "both"),
+                    "enabled": bool(getattr(pol, "enabled", True)),
+                    "bytes_per_second": int(getattr(pol, "bits_per_second", 0) or 0) // 8,
+                    "download_bytes_per_second": down_bps,
+                    "upload_bytes_per_second": up_bps,
+                }
+            )
         return {
             "version": 1,
             "pid": os.getpid(),
@@ -477,16 +556,7 @@ class WindivertEngine:
             "fail_open_policy": "passthrough",
             "error": self._error or degraded_reason,
             "updated_at": self._wall_time(),
-            "rules": [
-                {
-                    "key": key,
-                    "executable_path": getattr(pol, "executable_path", ""),
-                    "display_name": getattr(pol, "display_name", ""),
-                    "enabled": bool(getattr(pol, "enabled", True)),
-                    "bytes_per_second": int(getattr(pol, "bits_per_second", 0) or 0) // 8,
-                }
-                for key, pol in self._policies.items()
-            ],
+            "rules": rules_out,
             "stats": dict(self._stats),
         }
 
