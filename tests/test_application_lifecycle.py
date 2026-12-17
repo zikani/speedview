@@ -109,13 +109,26 @@ class TestApplicationLifecycle(unittest.TestCase):
              patch.dict(os.environ, {"PORT": "3000"}, clear=True):
             self.assertFalse(app_main._is_dev_preview_enabled())
             self.assertFalse(app_main._start_virtual_display_server(3000))
+            self.assertIsNone(app_main._start_offscreen_preview_server(3000))
+            self.assertFalse(app_main._activate_project_venv())
 
         with patch.dict(os.environ, {"PORT": "3000", "SPEEDVIEW_DISABLE_DEV_VNC": "1"}, clear=True):
             self.assertFalse(app_main._is_dev_preview_enabled())
+            self.assertIsNone(app_main._start_offscreen_preview_server(3000))
 
     def test_dev_preview_enabled_in_unfrozen_dev_with_port_and_cleanup(self):
         with patch.dict(os.environ, {"PORT": "3000"}, clear=True):
             self.assertTrue(app_main._is_dev_preview_enabled())
+
+        with patch.dict(os.environ, {"PORT": "3000"}, clear=True), \
+             patch("main.platform.system", return_value="Linux"), \
+             patch.object(os, "geteuid", create=True, return_value=1000):
+            res = app_main._ensure_dev_preview_dependencies(
+                3000,
+                probe_fn=lambda: (False, [], ["Xvfb"]),
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["degraded"])
 
         with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(app_main._is_dev_preview_enabled())
