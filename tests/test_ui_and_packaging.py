@@ -196,6 +196,38 @@ class TestUIAndPackaging(unittest.TestCase):
         ):
             self.assertIn(expected, iss_content)
 
+    def test_pyinstaller_specs_and_icon_utils_qtsvg_fallback(self):
+        import ast
+
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        for spec_name in ("speedview.spec", "speedview_installer.spec"):
+            spec_path = os.path.join(root, spec_name)
+            with open(spec_path, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=spec_name)
+            excludes = set()
+            for node in tree.body:
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == "excludes"
+                    and isinstance(node.value, ast.List)
+                ):
+                    for elt in node.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            excludes.add(elt.value)
+            for required_runtime_hook_mod in ("zipfile", "inspect", "pkgutil", "tempfile", "shutil"):
+                self.assertNotIn(
+                    required_runtime_hook_mod,
+                    excludes,
+                    f"{spec_name} must not exclude '{required_runtime_hook_mod}' needed by PyInstaller runtime hooks",
+                )
+
+        # Verify icon_utils can build an icon (or safely skip SVG fallback) even if PyQt5.QtSvg is absent
+        with patch.dict(sys.modules, {"PyQt5.QtSvg": None}):
+            icon = get_app_icon()
+            self.assertFalse(icon.isNull())
+
 
 if __name__ == "__main__":
     unittest.main()

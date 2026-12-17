@@ -14,6 +14,9 @@ hiddenimports = [
 if sys.platform == "win32":
     hiddenimports += [
         "win32com.client",
+        "win32api",
+        "pythoncom",
+        "pywintypes",
         "winshell",
     ]
 
@@ -53,7 +56,6 @@ excludes = [
     "sqlite3",
     "_sqlite3",
     "packaging",
-    "zipfile",
     "PyQt5.QtSvg",
     "PyQt5.QtBluetooth",
     "PyQt5.QtDesigner",

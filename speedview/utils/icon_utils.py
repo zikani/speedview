@@ -1,7 +1,6 @@
 import os
 import sys
 from PyQt5.QtGui import QIcon, QPixmap, QPainter
-from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtCore import Qt
 
 
@@ -53,6 +52,10 @@ def get_app_icon():
 
     svg_path = get_svg_icon_path()
     if os.path.exists(svg_path):
+        try:
+            from PyQt5.QtSvg import QSvgRenderer
+        except ImportError:
+            return icon
         renderer = QSvgRenderer(svg_path)
         if renderer.isValid():
             pixmap = QPixmap(128, 128)

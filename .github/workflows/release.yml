@@ -85,6 +85,12 @@ jobs:
           rc=$?
           set -e
           test "$rc" -eq 0 -o "$rc" -eq 124
+          ./dist/SpeedView-linux-x64-Setup --help
+          set +e
+          timeout 4s xvfb-run -a env QT_QPA_PLATFORM=offscreen ./dist/SpeedView-linux-x64-Setup
+          setup_rc=$?
+          set -e
+          test "$setup_rc" -eq 0 -o "$setup_rc" -eq 124
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4.6.2
@@ -197,6 +203,15 @@ jobs:
           if (-not $proc.HasExited) {
             $proc.Kill()
             $proc.WaitForExit()
+          }
+          $setupProc = Start-Process -FilePath "dist\SpeedView-Setup.exe" -PassThru
+          Start-Sleep -Seconds 3
+          if ($setupProc.HasExited -and $setupProc.ExitCode -ne 0) {
+            throw "SpeedView-Setup.exe crashed during smoke test with exit code $($setupProc.ExitCode)"
+          }
+          if (-not $setupProc.HasExited) {
+            $setupProc.Kill()
+            $setupProc.WaitForExit()
           }
 
       - name: Upload Windows release artifacts
