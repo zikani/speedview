@@ -520,7 +520,8 @@ def _configure_headless_qt(preview_handle=None):
         and not os.environ.get('QT_QPA_PLATFORM')
     ):
         if not os.environ.get('XDG_RUNTIME_DIR'):
-            runtime_dir = os.path.join(tempfile.gettempdir(), f'runtime-{os.getuid()}')
+            uid = os.getuid() if hasattr(os, 'getuid') else 'default'
+            runtime_dir = os.path.join(tempfile.gettempdir(), f'runtime-{uid}')
             os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
             os.environ['XDG_RUNTIME_DIR'] = runtime_dir
         if _is_dev_preview_enabled():

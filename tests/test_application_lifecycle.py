@@ -247,16 +247,29 @@ class TestApplicationLifecycle(unittest.TestCase):
 
     def test_configure_headless_qt_keeps_preview_server_open_during_bootstrap(self):
         fake_handle = {"server": object(), "state": {"capture": None, "click": None}}
-        with patch.dict(os.environ, {"PORT": "3000"}, clear=True), \
-             patch("main.platform.system", return_value="Linux"), \
-             patch("main._ensure_dev_preview_dependencies", return_value={"ok": True, "degraded": False, "error": None}) as boot_mock, \
-             patch("main._can_start_virtual_display", return_value=False), \
-             patch("main._stop_offscreen_preview_server") as stop_mock:
-            returned = app_main._configure_headless_qt(preview_handle=fake_handle)
-            self.assertIs(returned, fake_handle)
-            self.assertEqual(os.environ.get("QT_QPA_PLATFORM"), "offscreen")
-            boot_mock.assert_called_once_with(3000)
-            stop_mock.assert_not_called()
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"PORT": "3000", "XDG_RUNTIME_DIR": td}, clear=True), \
+                 patch("main.platform.system", return_value="Linux"), \
+                 patch("main._ensure_dev_preview_dependencies", return_value={"ok": True, "degraded": False, "error": None}) as boot_mock, \
+                 patch("main._can_start_virtual_display", return_value=False), \
+                 patch("main._stop_offscreen_preview_server") as stop_mock:
+                returned = app_main._configure_headless_qt(preview_handle=fake_handle)
+                self.assertIs(returned, fake_handle)
+                self.assertEqual(os.environ.get("QT_QPA_PLATFORM"), "offscreen")
+                boot_mock.assert_called_once_with(3000)
+                stop_mock.assert_not_called()
+
+            # Simulate Windows hosts where os.getuid does not exist and XDG_RUNTIME_DIR is unset
+            real_hasattr = hasattr
+            with patch.dict(os.environ, {"PORT": "3000"}, clear=True), \
+                 patch("main.platform.system", return_value="Linux"), \
+                 patch("main.tempfile.gettempdir", return_value=td), \
+                 patch("main._ensure_dev_preview_dependencies", return_value={"ok": True, "degraded": False, "error": None}), \
+                 patch("main._can_start_virtual_display", return_value=False), \
+                 patch("builtins.hasattr", side_effect=lambda obj, name: False if obj is os and name == "getuid" else real_hasattr(obj, name)):
+                returned = app_main._configure_headless_qt(preview_handle=fake_handle)
+                self.assertIs(returned, fake_handle)
+                self.assertTrue(os.environ.get("XDG_RUNTIME_DIR", "").endswith("runtime-default"))
 
 
 if __name__ == "__main__":
