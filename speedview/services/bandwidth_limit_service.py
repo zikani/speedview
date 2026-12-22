@@ -345,6 +345,7 @@ class BandwidthLimitService:
         exe_key = canonical_identity_key(canon)
         deadline = time.monotonic() + 12.0
         confirmed_status = None
+        poll_interval = 0.15
         while time.monotonic() < deadline:
             status = self._windivert.engine_status()
             if status is not None:
@@ -352,7 +353,8 @@ class BandwidthLimitService:
                 if found and mismatch is None:
                     confirmed_status = status
                     break
-            time.sleep(0.4)
+            time.sleep(poll_interval)
+            poll_interval = min(0.4, poll_interval + 0.05)
 
         if confirmed_status is None:
             policy.state = BandwidthPolicyState.CONFIGURED

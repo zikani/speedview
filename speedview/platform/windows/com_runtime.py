@@ -60,6 +60,29 @@ def is_admin() -> bool:
     return bool(geteuid is not None and geteuid() == 0)
 
 
+_ADVAPI32_DLL: Any = None
+
+
+def _get_advapi32() -> Any:
+    """Lazily load and cache advapi32.dll with SCM function signatures configured once."""
+    global _ADVAPI32_DLL
+    if _ADVAPI32_DLL is None:
+        dll = ctypes.WinDLL("advapi32", use_last_error=True)
+        handle_type = ctypes.c_void_p
+        dll.OpenSCManagerW.restype = handle_type
+        dll.OpenSCManagerW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
+        dll.OpenServiceW.restype = handle_type
+        dll.OpenServiceW.argtypes = [handle_type, ctypes.c_wchar_p, ctypes.c_ulong]
+        dll.StartServiceW.restype = ctypes.c_long
+        dll.StartServiceW.argtypes = [handle_type, ctypes.c_ulong, ctypes.c_void_p]
+        dll.QueryServiceStatus.restype = ctypes.c_long
+        dll.QueryServiceStatus.argtypes = [handle_type, ctypes.c_void_p]
+        dll.CloseServiceHandle.restype = ctypes.c_long
+        dll.CloseServiceHandle.argtypes = [handle_type]
+        _ADVAPI32_DLL = dll
+    return _ADVAPI32_DLL
+
+
 def check_windows_service_running(service_name: str) -> Optional[bool]:
     """
     Query Windows Service Control Manager via Win32 advapi32 for whether `service_name` is RUNNING.
@@ -82,16 +105,7 @@ def check_windows_service_running(service_name: str) -> Optional[bool]:
             ("dwWaitHint", ctypes.c_ulong),
         ]
 
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    handle_type = ctypes.c_void_p
-    advapi32.OpenSCManagerW.restype = handle_type
-    advapi32.OpenSCManagerW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
-    advapi32.OpenServiceW.restype = handle_type
-    advapi32.OpenServiceW.argtypes = [handle_type, ctypes.c_wchar_p, ctypes.c_ulong]
-    advapi32.QueryServiceStatus.restype = ctypes.c_long
-    advapi32.QueryServiceStatus.argtypes = [handle_type, ctypes.c_void_p]
-    advapi32.CloseServiceHandle.restype = ctypes.c_long
-    advapi32.CloseServiceHandle.argtypes = [handle_type]
+    advapi32 = _get_advapi32()
     scm = advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
     if not scm:
         return None
@@ -132,19 +146,7 @@ def start_windows_service(service_name: str, timeout: float = 8.0) -> bool:
             ("dwWaitHint", ctypes.c_ulong),
         ]
 
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    handle_type = ctypes.c_void_p
-    advapi32.OpenSCManagerW.restype = handle_type
-    advapi32.OpenSCManagerW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
-    advapi32.OpenServiceW.restype = handle_type
-    advapi32.OpenServiceW.argtypes = [handle_type, ctypes.c_wchar_p, ctypes.c_ulong]
-    advapi32.StartServiceW.restype = ctypes.c_long
-    advapi32.StartServiceW.argtypes = [handle_type, ctypes.c_ulong, ctypes.c_void_p]
-    advapi32.QueryServiceStatus.restype = ctypes.c_long
-    advapi32.QueryServiceStatus.argtypes = [handle_type, ctypes.c_void_p]
-    advapi32.CloseServiceHandle.restype = ctypes.c_long
-    advapi32.CloseServiceHandle.argtypes = [handle_type]
-
+    advapi32 = _get_advapi32()
     scm = advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
     if not scm:
         err = ctypes.get_last_error()

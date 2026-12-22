@@ -624,6 +624,159 @@ class TestFirewallService(unittest.TestCase):
         self.assertEqual(len(uuids_a), 4)
         self.assertEqual(uuids_a, uuids_b)
 
+    def test_terminate_connections_dual_stack_and_pid_reuse_guard(self):
+        target_exe = "C:\\Apps\\dual.exe"
+        v4_conns = [
+            SimpleNamespace(pid=10, status="ESTABLISHED", laddr=("192.168.1.5", 5001), raddr=("1.1.1.1", 443)),
+            SimpleNamespace(pid=10, status="ESTABLISHED", laddr=("192.168.1.5", 5002), raddr=("1.0.0.1", 443)),
+        ]
+        v6_conns = [
+            SimpleNamespace(pid=10, status="ESTABLISHED", laddr=("2001:db8::1", 6001), raddr=("2606:4700::1", 443)),
+        ]
+        proc_calls = {"n": 0}
+
+        def _proc(pid):
+            proc_calls["n"] += 1
+            # Simulate PID 10 being reused between first and second v4 socket
+            if proc_calls["n"] == 1:
+                return SimpleNamespace(exe=lambda: target_exe, create_time=lambda: 100.0)
+            return SimpleNamespace(exe=lambda: "C:\\Apps\\innocent.exe", create_time=lambda: 200.0)
+
+        killed_v4 = []
+        killed_v6 = []
+        count = terminate_executable_connections(
+            target_exe,
+            platform_name="Windows",
+            net_connections_fn=lambda kind="tcp4": v4_conns if kind == "tcp4" else v6_conns,
+            process_factory=_proc,
+            tcp_row_deleter=lambda lip, lp, rip, rp: (killed_v4.append((lip, lp, rip, rp)) or True),
+            tcp6_row_deleter=lambda lip, lp, rip, rp: (killed_v6.append((lip, lp, rip, rp)) or True),
+        )
+        # First v4 socket killed; PID reuse detected before second v4 and v6 sockets!
+        self.assertEqual(count, 1)
+        self.assertEqual(killed_v4, [("192.168.1.5", 5001, "1.1.1.1", 443)])
+        self.assertEqual(killed_v6, [])
+
+        # When PID remains stable, both IPv4 and IPv6 sockets are terminated
+        killed_v4.clear()
+        killed_v6.clear()
+        count_stable = terminate_executable_connections(
+            target_exe,
+            platform_name="Windows",
+            net_connections_fn=lambda kind="tcp4": v4_conns if kind == "tcp4" else v6_conns,
+            process_factory=lambda _pid: SimpleNamespace(exe=lambda: target_exe, create_time=lambda: 100.0),
+            tcp_row_deleter=lambda lip, lp, rip, rp: (killed_v4.append((lip, lp, rip, rp)) or True),
+            tcp6_row_deleter=lambda lip, lp, rip, rp: (killed_v6.append((lip, lp, rip, rp)) or True),
+        )
+        self.assertEqual(count_stable, 3)
+        self.assertEqual(len(killed_v4), 2)
+        self.assertEqual(len(killed_v6), 1)
+
+    def test_wfp_atomic_transaction_weights_and_verification(self):
+        import ctypes
+        from speedview.platform.windows.wfp_provider import (
+            FWPM_FILTER_FLAG_INDEXED,
+            FWPM_FILTER_FLAG_PERSISTENT,
+            FWP_UINT64,
+            MAX_WFP_FILTER_WEIGHT,
+            _FWP_BYTE_BLOB,
+            _Win32WfpBackend,
+        )
+
+        class _FakeWfpDll:
+            def __init__(self, fail_on_add=99):
+                self.tx_begun = 0
+                self.tx_committed = 0
+                self.tx_aborted = 0
+                self.filters_added = []
+                self.filters_deleted = 0
+                self.fail_on_add = fail_on_add
+                self.store = set()
+
+            def FwpmEngineOpen0(self, _srv, _authn, _auth, _sess, handle_ref):
+                handle_ref._obj.value = 1234
+                return 0
+
+            def FwpmEngineClose0(self, _h):
+                return 0
+
+            def FwpmTransactionBegin0(self, _h, _flags):
+                self.tx_begun += 1
+                return 0
+
+            def FwpmTransactionCommit0(self, _h):
+                self.tx_committed += 1
+                return 0
+
+            def FwpmTransactionAbort0(self, _h):
+                self.tx_aborted += 1
+                return 0
+
+            def FwpmSubLayerAdd0(self, _h, _sub, _sd):
+                return 0
+
+            def FwpmGetAppIdFromFileName0(self, _exe, blob_ptr_ref):
+                blob = _FWP_BYTE_BLOB()
+                blob_ptr_ref._obj.contents = blob
+                return 0
+
+            def FwpmFreeMemory0(self, _ptr_ref):
+                return None
+
+            def FwpmFilterDeleteByKey0(self, _h, guid_ref):
+                key = bytes(ctypes.string_at(guid_ref, 16))
+                if key in self.store:
+                    self.store.remove(key)
+                    self.filters_deleted += 1
+                    return 0
+                return 0x80320003
+
+            def FwpmFilterAdd0(self, _h, filt_ref, _sd, _id_ref):
+                if len(self.filters_added) == self.fail_on_add:
+                    return 0x80070005
+                filt = filt_ref._obj
+                self.filters_added.append((
+                    filt.flags,
+                    filt.weight.type,
+                    filt.weight.value.uint64.contents.value,
+                ))
+                key = bytes(ctypes.string_at(ctypes.byref(filt.filterKey), 16))
+                self.store.add(key)
+                return 0
+
+            def FwpmFilterGetByKey0(self, _h, guid_ref, filt_ptr_ref):
+                from speedview.platform.windows.wfp_provider import _FWPM_FILTER0
+
+                key = bytes(ctypes.string_at(guid_ref, 16))
+                if key in self.store:
+                    filt_ptr_ref._obj.contents = _FWPM_FILTER0()
+                    return 0
+                return 0x80320003
+
+        backend = object.__new__(_Win32WfpBackend)
+        fake_dll = _FakeWfpDll()
+        backend._dll = fake_dll
+        exe = "C:\\Apps\\kernel.exe"
+        added = backend.block_app(exe, "KernelApp")
+        self.assertEqual(added, 4)
+        self.assertEqual((fake_dll.tx_begun, fake_dll.tx_committed, fake_dll.tx_aborted), (1, 1, 0))
+        for flags, wtype, wval in fake_dll.filters_added:
+            self.assertEqual(flags, FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_INDEXED)
+            self.assertEqual(wtype, FWP_UINT64)
+            self.assertEqual(wval, MAX_WFP_FILTER_WEIGHT)
+        self.assertTrue(backend.is_app_blocked(exe))
+
+        removed = backend.clear_app_filters([exe])
+        self.assertEqual(removed, 4)
+        self.assertFalse(backend.is_app_blocked(exe))
+
+        # Transaction aborts cleanly on partial failure
+        fail_dll = _FakeWfpDll(fail_on_add=2)
+        backend._dll = fail_dll
+        with self.assertRaises(WindowsProviderError):
+            backend.block_app(exe, "KernelApp")
+        self.assertEqual((fail_dll.tx_begun, fail_dll.tx_committed, fail_dll.tx_aborted), (1, 0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

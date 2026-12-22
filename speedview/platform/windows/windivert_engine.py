@@ -37,9 +37,17 @@ STATUS_REFRESH_SECONDS = 2.0
 RECV_TIMEOUT_SECONDS = 0.5
 STATUS_STALE_SECONDS = 15.0
 CONN_MAP_TTL_SECONDS = 0.5
+PID_REVALIDATE_INTERVAL_SECONDS = 0.05
 PID_EXE_TTL_SECONDS = 300.0
+MAX_TRACKED_APPS = 512
 OPEN_RETRY_SECONDS = 5.0
-ENGINE_FILTER = "tcp or udp"
+STATUS_REPLACE_RETRIES = 4
+ENGINE_FILTER = "not loopback and (tcp or udp)"
+
+# WinDivert driver queue tuning for high-throughput burst stability
+WINDIVERT_QUEUE_LENGTH = 8192
+WINDIVERT_QUEUE_TIME_MS = 2000
+WINDIVERT_QUEUE_SIZE_BYTES = 4 * 1024 * 1024
 
 PROTOCOL_TCP = 6
 PROTOCOL_UDP = 17
@@ -108,6 +116,9 @@ class _ConnectionTable:
         self._udp_local_map: Dict[Tuple[str, int], int] = {}
         # pid -> (exe_key, create_time, canon_path, cached_at)
         self._pid_exe: Dict[int, Tuple[str, Optional[float], str, float]] = {}
+        self._pid_checked_at: Dict[int, float] = {}
+        self._pid_checked_gen: Dict[int, int] = {}
+        self._rebuild_gen = 0
         self._exe_paths: Dict[str, str] = {}
         self._built_at = 0.0
         self.conn_enum_errors = 0
@@ -182,6 +193,7 @@ class _ConnectionTable:
         self._map = new_map
         self._udp_local_map = new_udp_local
         self._built_at = now
+        self._rebuild_gen += 1
 
         active_pids = set(new_map.values()) | set(new_udp_local.values())
         for pid in list(self._pid_exe.keys()):
@@ -190,6 +202,14 @@ class _ConnectionTable:
                 # and proactively prune absent PIDs whose TTL expired.
                 if now - self._pid_exe[pid][3] > PID_EXE_TTL_SECONDS:
                     del self._pid_exe[pid]
+                    self._pid_checked_at.pop(pid, None)
+                    self._pid_checked_gen.pop(pid, None)
+
+        if len(self._exe_paths) > MAX_TRACKED_APPS:
+            live_keys = {entry[0] for entry in self._pid_exe.values()}
+            for key in list(self._exe_paths.keys()):
+                if key not in live_keys and len(self._exe_paths) > MAX_TRACKED_APPS // 2:
+                    del self._exe_paths[key]
 
     @staticmethod
     def _read_create_time(proc: Any) -> Tuple[bool, Optional[float]]:
@@ -204,10 +224,25 @@ class _ConnectionTable:
 
     def _exe_key_for_pid(self, pid: int, now: float) -> Tuple[Optional[str], str]:
         cached = self._pid_exe.get(pid)
+        if cached is not None:
+            cached_key, cached_ct, _cached_canon, cached_ts = cached
+            last_checked = self._pid_checked_at.get(pid, -1e9)
+            last_gen = self._pid_checked_gen.get(pid, -1)
+            # Fast path: reuse verified PID->exe mapping within the same rebuild
+            # generation and short revalidation window to avoid per-packet syscalls.
+            if (
+                last_gen == self._rebuild_gen
+                and 0.0 <= now - last_checked < PID_REVALIDATE_INTERVAL_SECONDS
+                and 0.0 <= now - cached_ts < PID_EXE_TTL_SECONDS
+            ):
+                return cached_key, "matched"
+
         try:
             proc = self._process_factory_fn(pid)
         except Exception as exc:
             self._pid_exe.pop(pid, None)
+            self._pid_checked_at.pop(pid, None)
+            self._pid_checked_gen.pop(pid, None)
             self.pid_lookup_errors += 1
             self.last_lookup_error = str(exc)
             return None, "pid_lookup_failed"
@@ -216,28 +251,38 @@ class _ConnectionTable:
             has_ct, live_ct = self._read_create_time(proc)
         except Exception as exc:
             self._pid_exe.pop(pid, None)
+            self._pid_checked_at.pop(pid, None)
+            self._pid_checked_gen.pop(pid, None)
             self.pid_lookup_errors += 1
             self.last_lookup_error = str(exc)
             return None, "pid_lookup_failed"
 
         if cached is not None and now - cached[3] < PID_EXE_TTL_SECONDS:
-            cached_key, cached_ct, cached_canon, _ts = cached
+            cached_key, cached_ct, _cached_canon, _ts = cached
             if has_ct and cached_ct is not None and abs(live_ct - cached_ct) <= 1e-6:
+                self._pid_checked_at[pid] = now
+                self._pid_checked_gen[pid] = self._rebuild_gen
                 return cached_key, "matched"
             # PID reused (different create_time) or process lacks instance identity -> invalidate
             self._pid_exe.pop(pid, None)
+            self._pid_checked_at.pop(pid, None)
+            self._pid_checked_gen.pop(pid, None)
 
         try:
             exe_path = proc.exe()
             canon = canonicalize_executable_path(exe_path)
             if not canon:
                 self._pid_exe.pop(pid, None)
+                self._pid_checked_at.pop(pid, None)
+                self._pid_checked_gen.pop(pid, None)
                 self.pid_lookup_errors += 1
                 self.last_lookup_error = f"Unresolvable executable path for PID {pid}"
                 return None, "pid_lookup_failed"
             exe_key = canonical_identity_key(canon)
         except Exception as exc:
             self._pid_exe.pop(pid, None)
+            self._pid_checked_at.pop(pid, None)
+            self._pid_checked_gen.pop(pid, None)
             self.pid_lookup_errors += 1
             self.last_lookup_error = str(exc)
             return None, "pid_lookup_failed"
@@ -245,9 +290,13 @@ class _ConnectionTable:
         self._exe_paths[exe_key] = canon
         if has_ct and live_ct is not None:
             self._pid_exe[pid] = (exe_key, live_ct, canon, now)
+            self._pid_checked_at[pid] = now
+            self._pid_checked_gen[pid] = self._rebuild_gen
         else:
             # Do not trust long-lived cache without process creation-time identity
             self._pid_exe.pop(pid, None)
+            self._pid_checked_at.pop(pid, None)
+            self._pid_checked_gen.pop(pid, None)
         return exe_key, "matched"
 
     def resolve_flow(
@@ -413,7 +462,24 @@ class WindivertEngine:
     def _default_divert_factory(self) -> Any:
         import pydivert  # type: ignore
 
-        return pydivert.WinDivert(ENGINE_FILTER).open()
+        handle = pydivert.WinDivert(ENGINE_FILTER).open()
+        # Tune driver queue lengths/buffers for high-throughput burst stability
+        param_enum = getattr(pydivert, "Param", None)
+        set_param = getattr(handle, "set_param", None)
+        if param_enum is not None and callable(set_param):
+            for attr, value in (
+                ("QUEUE_LEN", WINDIVERT_QUEUE_LENGTH),
+                ("QUEUE_LENGTH", WINDIVERT_QUEUE_LENGTH),
+                ("QUEUE_TIME", WINDIVERT_QUEUE_TIME_MS),
+                ("QUEUE_SIZE", WINDIVERT_QUEUE_SIZE_BYTES),
+            ):
+                param = getattr(param_enum, attr, None)
+                if param is not None:
+                    try:
+                        set_param(param, value)
+                    except Exception:
+                        pass
+        return handle
 
     def _open_divert(self, now: float) -> bool:
         if now < self._divert_retry_at:
@@ -465,14 +531,16 @@ class WindivertEngine:
                 remote_ip, remote_port = getattr(packet, "src_addr", None), getattr(packet, "src_port", None)
                 direction = "down"
 
-            exe_key, _reason = self._conn_table.resolve_flow(
+            exe_key, reason = self._conn_table.resolve_flow(
                 proto, local_ip, local_port, remote_ip, remote_port, now=now
             )
-            self._sync_conn_stats()
             if not exe_key:
+                self._sync_conn_stats()
                 self._stats["packets_bypassed_unknown"] += 1
                 self._divert.send(packet, recalculate_checksum=False)
                 return True
+            if reason == "pid_lookup_failed":
+                self._sync_conn_stats()
 
             size = len(getattr(packet, "raw", b"") or b"") or 1
             self._record_app_bytes(exe_key, direction, size)
@@ -572,6 +640,12 @@ class WindivertEngine:
     def _record_app_bytes(self, exe_key: str, direction: str, size: int) -> None:
         entry = self._app_bytes.get(exe_key)
         if entry is None:
+            if len(self._app_bytes) >= MAX_TRACKED_APPS:
+                # Evict oldest unthrottled entry to prevent unbounded daemon memory growth
+                for old_key in list(self._app_bytes.keys()):
+                    if old_key not in self._direction_rules:
+                        del self._app_bytes[old_key]
+                        break
             pol = self._policies.get(exe_key)
             exe_path = ""
             if hasattr(self._conn_table, "get_exe_path"):
@@ -599,6 +673,7 @@ class WindivertEngine:
         path = self.status_path
         if not path:
             return
+        tmp_path = None
         try:
             parent = os.path.dirname(os.path.abspath(path))
             os.makedirs(parent, exist_ok=True)
@@ -606,9 +681,24 @@ class WindivertEngine:
             fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".wd_status_", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f)
-            os.replace(tmp_path, path)
+            for attempt in range(STATUS_REPLACE_RETRIES):
+                try:
+                    os.replace(tmp_path, path)
+                    tmp_path = None
+                    break
+                except PermissionError:
+                    if attempt < STATUS_REPLACE_RETRIES - 1:
+                        self._sleep(0.015 * (attempt + 1))
+                        continue
+                    raise
         except Exception as exc:
             logger.debug("Failed to write engine status: %s", exc)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def _stop_requested(self) -> bool:
         return bool(self.stop_path) and os.path.exists(self.stop_path)

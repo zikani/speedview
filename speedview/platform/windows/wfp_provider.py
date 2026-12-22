@@ -42,7 +42,9 @@ _WFP_BLOCK_LAYERS = (
 
 FWPM_SUBLAYER_FLAG_PERSISTENT = 0x00000001
 FWPM_FILTER_FLAG_PERSISTENT = 0x00000001
+FWPM_FILTER_FLAG_INDEXED = 0x00000004
 FWP_MATCH_EQUAL = 0
+FWP_UINT64 = 4
 FWP_BYTE_BLOB_TYPE = 7
 FWP_EMPTY = 0
 FWP_ACTION_BLOCK = 0x00000001 | 0x00001000  # FWP_ACTION_FLAG_TERMINATING | 1 -> 0x1001
@@ -50,6 +52,7 @@ RPC_C_AUTHN_WINNT = 10
 FWP_E_ALREADY_EXISTS = 0x80320009
 FWP_E_FILTER_NOT_FOUND = 0x80320003
 FWP_E_SUBLAYER_NOT_FOUND = 0x80320007
+MAX_WFP_FILTER_WEIGHT = 0xFFFFFFFFFFFFFFFF
 
 
 class _GUID(ctypes.Structure):
@@ -211,6 +214,18 @@ class _Win32WfpBackend:
             ctypes.POINTER(_GUID),
         ]
         self._dll.FwpmSubLayerDeleteByKey0.restype = ctypes.c_uint32
+        self._dll.FwpmFilterGetByKey0.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(ctypes.POINTER(_FWPM_FILTER0)),
+        ]
+        self._dll.FwpmFilterGetByKey0.restype = ctypes.c_uint32
+        self._dll.FwpmTransactionBegin0.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self._dll.FwpmTransactionBegin0.restype = ctypes.c_uint32
+        self._dll.FwpmTransactionCommit0.argtypes = [ctypes.c_void_p]
+        self._dll.FwpmTransactionCommit0.restype = ctypes.c_uint32
+        self._dll.FwpmTransactionAbort0.argtypes = [ctypes.c_void_p]
+        self._dll.FwpmTransactionAbort0.restype = ctypes.c_uint32
 
     def _open_engine(self) -> ctypes.c_void_p:
         handle = ctypes.c_void_p()
@@ -222,6 +237,23 @@ class _Win32WfpBackend:
     def _close_engine(self, handle: ctypes.c_void_p) -> None:
         if handle and handle.value:
             self._dll.FwpmEngineClose0(handle)
+
+    def _begin_tx(self, engine: ctypes.c_void_p) -> bool:
+        rc = self._dll.FwpmTransactionBegin0(engine, 0)
+        if rc != 0:
+            raise WindowsProviderError(f"FwpmTransactionBegin0 failed (0x{rc:08X})", hresult=rc)
+        return True
+
+    def _commit_tx(self, engine: ctypes.c_void_p) -> None:
+        rc = self._dll.FwpmTransactionCommit0(engine)
+        if rc != 0:
+            raise WindowsProviderError(f"FwpmTransactionCommit0 failed (0x{rc:08X})", hresult=rc)
+
+    def _abort_tx(self, engine: ctypes.c_void_p) -> None:
+        try:
+            self._dll.FwpmTransactionAbort0(engine)
+        except Exception:
+            pass
 
     def _ensure_sublayer(self, engine: ctypes.c_void_p) -> None:
         sub = _FWPM_SUBLAYER0()
@@ -237,7 +269,9 @@ class _Win32WfpBackend:
     def block_app(self, canonical_exe: str, display_name: str = "") -> int:
         engine = self._open_engine()
         app_id_ptr = ctypes.POINTER(_FWP_BYTE_BLOB)()
+        in_tx = False
         try:
+            in_tx = self._begin_tx(engine)
             self._ensure_sublayer(engine)
             rc = self._dll.FwpmGetAppIdFromFileName0(canonical_exe, ctypes.byref(app_id_ptr))
             if rc != 0 or not app_id_ptr:
@@ -249,6 +283,7 @@ class _Win32WfpBackend:
             uuids = build_wfp_filter_uuids(canonical_exe)
             added = 0
             label = display_name or canonical_exe
+            max_weight = ctypes.c_uint64(MAX_WFP_FILTER_WEIGHT)
             for suffix, layer_uuid in _WFP_BLOCK_LAYERS:
                 filt_uuid = uuids[suffix]
                 filt_guid = _GUID.from_uuid(filt_uuid)
@@ -265,10 +300,11 @@ class _Win32WfpBackend:
                 filt.filterKey = filt_guid
                 filt.displayData.name = f"SpeedView WFP Block ({label} - {suffix})"
                 filt.displayData.description = f"Kernel ALE block for {canonical_exe}"
-                filt.flags = FWPM_FILTER_FLAG_PERSISTENT
+                filt.flags = FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_INDEXED
                 filt.layerKey = _GUID.from_uuid(layer_uuid)
                 filt.subLayerKey = _GUID.from_uuid(SPEEDVIEW_WFP_SUBLAYER_UUID)
-                filt.weight.type = FWP_EMPTY
+                filt.weight.type = FWP_UINT64
+                filt.weight.value.uint64 = ctypes.pointer(max_weight)
                 filt.numFilterConditions = 1
                 filt.filterCondition = ctypes.pointer(cond)
                 filt.action.type = FWP_ACTION_BLOCK
@@ -281,8 +317,13 @@ class _Win32WfpBackend:
                         hresult=add_rc,
                     )
                 added += 1
+
+            self._commit_tx(engine)
+            in_tx = False
             return added
         finally:
+            if in_tx:
+                self._abort_tx(engine)
             if app_id_ptr:
                 raw_ptr = ctypes.c_void_p(ctypes.cast(app_id_ptr, ctypes.c_void_p).value)
                 self._dll.FwpmFreeMemory0(ctypes.byref(raw_ptr))
@@ -291,7 +332,9 @@ class _Win32WfpBackend:
     def unblock_app(self, canonical_exe: str) -> int:
         engine = self._open_engine()
         removed = 0
+        in_tx = False
         try:
+            in_tx = self._begin_tx(engine)
             for filt_uuid in build_wfp_filter_uuids(canonical_exe).values():
                 guid = _GUID.from_uuid(filt_uuid)
                 rc = self._dll.FwpmFilterDeleteByKey0(engine, ctypes.byref(guid))
@@ -299,8 +342,49 @@ class _Win32WfpBackend:
                     removed += 1
                 elif rc != FWP_E_FILTER_NOT_FOUND:
                     logger.debug("FwpmFilterDeleteByKey0 rc=0x%08X", rc)
+            self._commit_tx(engine)
+            in_tx = False
             return removed
         finally:
+            if in_tx:
+                self._abort_tx(engine)
+            self._close_engine(engine)
+
+    def is_app_blocked(self, canonical_exe: str) -> bool:
+        engine = self._open_engine()
+        try:
+            uuids = build_wfp_filter_uuids(canonical_exe)
+            found = 0
+            for filt_uuid in uuids.values():
+                guid = _GUID.from_uuid(filt_uuid)
+                filt_ptr = ctypes.POINTER(_FWPM_FILTER0)()
+                rc = self._dll.FwpmFilterGetByKey0(engine, ctypes.byref(guid), ctypes.byref(filt_ptr))
+                if rc == 0 and filt_ptr:
+                    found += 1
+                    raw_ptr = ctypes.c_void_p(ctypes.cast(filt_ptr, ctypes.c_void_p).value)
+                    self._dll.FwpmFreeMemory0(ctypes.byref(raw_ptr))
+            return found == len(uuids)
+        finally:
+            self._close_engine(engine)
+
+    def clear_app_filters(self, canonical_exes: Any) -> int:
+        engine = self._open_engine()
+        removed = 0
+        in_tx = False
+        try:
+            in_tx = self._begin_tx(engine)
+            for exe in canonical_exes:
+                for filt_uuid in build_wfp_filter_uuids(exe).values():
+                    guid = _GUID.from_uuid(filt_uuid)
+                    rc = self._dll.FwpmFilterDeleteByKey0(engine, ctypes.byref(guid))
+                    if rc == 0:
+                        removed += 1
+            self._commit_tx(engine)
+            in_tx = False
+            return removed
+        finally:
+            if in_tx:
+                self._abort_tx(engine)
             self._close_engine(engine)
 
 
@@ -360,3 +444,33 @@ class WindowsWfpProvider:
         if not self._is_admin_fn():
             return 0
         return int(self._get_backend().unblock_app(canon))
+
+    def is_app_blocked(self, executable_path: str) -> bool:
+        """Verify all SpeedView WFP kernel block filters for `executable_path` exist in BFE."""
+        canon = canonicalize_executable_path(executable_path)
+        if not canon or not self.is_windows or not self.is_available() or not self._is_admin_fn():
+            return False
+        backend = self._get_backend()
+        checker = getattr(backend, "is_app_blocked", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(canon))
+        except Exception:
+            return False
+
+    def clear_app_filters(self, executable_paths: Any) -> int:
+        """Atomically remove SpeedView WFP block filters for a collection of executables."""
+        if not self.is_windows or not self.is_available() or not self._is_admin_fn():
+            return 0
+        canons = [c for p in (executable_paths or []) if (c := canonicalize_executable_path(p))]
+        if not canons:
+            return 0
+        backend = self._get_backend()
+        clearer = getattr(backend, "clear_app_filters", None)
+        if callable(clearer):
+            return int(clearer(canons))
+        removed = 0
+        for canon in canons:
+            removed += int(backend.unblock_app(canon))
+        return removed

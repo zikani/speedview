@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import time
 from typing import Any, Dict
 
 from speedview.platform.windows.com_runtime import WindowsProviderError
@@ -15,9 +16,26 @@ def _write_result(out_path: str, data: Dict[str, Any]) -> None:
     if not out_path:
         return
     tmp_path = f"{out_path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp_path, out_path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, out_path)
+                tmp_path = ""
+                break
+            except PermissionError:
+                if attempt < 3:
+                    time.sleep(0.015 * (attempt + 1))
+                    continue
+                raise
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def execute_elevated_request(req: Dict[str, Any]) -> Dict[str, Any]:
@@ -98,25 +116,25 @@ def execute_elevated_request(req: Dict[str, Any]) -> Dict[str, Any]:
     if op == "firewall_cleanup":
         fw = WindowsFirewallComProvider()
         removed = fw.cleanup_all_rules()
-        for item in payload.get("restore_entries") or []:
-            if not isinstance(item, dict):
-                continue
+        entries = [item for item in (payload.get("restore_entries") or []) if isinstance(item, dict)]
+        exes = [str(item.get("executable_path") or "") for item in entries if item.get("executable_path")]
+        if exes:
+            try:
+                WindowsWfpProvider().clear_app_filters(exes)
+            except Exception:
+                pass
+        for item in entries:
             exe = str(item.get("executable_path") or "")
             restore_names = item.get("rule_names") or []
-            if exe:
+            if exe and isinstance(restore_names, list) and restore_names:
                 try:
-                    WindowsWfpProvider().unblock_app(exe)
+                    fw.set_external_rules_enabled(
+                        executable_path=exe,
+                        enabled=True,
+                        rule_names=[str(r) for r in restore_names if r],
+                    )
                 except Exception:
                     pass
-                if isinstance(restore_names, list) and restore_names:
-                    try:
-                        fw.set_external_rules_enabled(
-                            executable_path=exe,
-                            enabled=True,
-                            rule_names=[str(r) for r in restore_names if r],
-                        )
-                    except Exception:
-                        pass
         return {"ok": True, "removed": removed}
 
     if op == "firewall_profile_set":

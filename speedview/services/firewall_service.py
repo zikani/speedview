@@ -5,6 +5,7 @@ import os
 import platform
 import re
 import tempfile
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import psutil
@@ -86,8 +87,16 @@ class FirewallOverrideStore:
                 os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
-            os.replace(tmp_path, self.store_file)
-            tmp_path = None
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_path, self.store_file)
+                    tmp_path = None
+                    break
+                except PermissionError:
+                    if attempt < 3:
+                        time.sleep(0.015 * (attempt + 1))
+                        continue
+                    raise
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 try:
@@ -477,7 +486,9 @@ class FirewallService:
                 f"Windows Firewall COM query did not confirm {expected.value} rule for {canon}."
             )
         verified.terminated_connections = killed_count
-        verified.wfp_blocked = wfp_count > 0
+        verified.wfp_blocked = wfp_count > 0 or (
+            action == "Block" and do_wfp and bool(getattr(self.wfp_provider, "is_app_blocked", lambda _p: False)(canon))
+        )
         verified.external_rules_overridden = len(overridden_names)
         return verified
 
@@ -579,21 +590,30 @@ class FirewallService:
             return int(resp.get("removed") or 0)
 
         removed = int(self.provider.cleanup_all_rules())
+        exes_to_clear = [str(e.get("executable_path") or "") for e in restore_entries if e.get("executable_path")]
+        if exes_to_clear:
+            clear_fn = getattr(self.wfp_provider, "clear_app_filters", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn(exes_to_clear)
+                except Exception:
+                    pass
+            else:
+                for exe in exes_to_clear:
+                    try:
+                        self.wfp_provider.unblock_app(exe)
+                    except Exception:
+                        pass
         for entry in restore_entries:
             exe = str(entry.get("executable_path") or "")
             rule_names = [str(n) for n in (entry.get("rule_names") or []) if n]
-            if exe:
+            if exe and rule_names:
                 try:
-                    self.wfp_provider.unblock_app(exe)
+                    self.provider.set_external_rules_enabled(
+                        executable_path=exe,
+                        enabled=True,
+                        rule_names=rule_names,
+                    )
                 except Exception:
                     pass
-                if rule_names:
-                    try:
-                        self.provider.set_external_rules_enabled(
-                            executable_path=exe,
-                            enabled=True,
-                            rule_names=rule_names,
-                        )
-                    except Exception:
-                        pass
         return removed

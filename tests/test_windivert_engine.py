@@ -623,6 +623,81 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(_protocol_number(SimpleNamespace(protocol=17)), 17)
         self.assertIsNone(_protocol_number(SimpleNamespace(protocol=None)))
 
+    def test_engine_filter_excludes_loopback(self):
+        from speedview.platform.windows.windivert_engine import ENGINE_FILTER
+
+        self.assertIn("not loopback", ENGINE_FILTER)
+        self.assertIn("tcp or udp", ENGINE_FILTER)
+
+    def test_pid_cache_skips_redundant_lookups_and_revalidates_after_interval(self):
+        exe = "C:\\Apps\\fast.exe"
+        conns = [
+            SimpleNamespace(
+                pid=5050,
+                type=socket.SOCK_STREAM,
+                status="ESTABLISHED",
+                laddr=("192.168.1.10", 52000),
+                raddr=("1.1.1.1", 443),
+            )
+        ]
+        calls = {"count": 0, "ct": 500.0, "exe": exe}
+
+        def fake_proc(pid):
+            calls["count"] += 1
+            return SimpleNamespace(exe=lambda: calls["exe"], create_time=lambda: calls["ct"])
+
+        table = _ConnectionTable(
+            net_connections_fn=lambda kind="inet": conns,
+            process_factory_fn=fake_proc,
+            monotonic_fn=lambda: 100.0,
+        )
+        # First packet resolves and caches PID 5050
+        k1 = table.exe_key_for_flow(PROTOCOL_TCP, "192.168.1.10", 52000, "1.1.1.1", 443, now=100.0)
+        self.assertEqual(k1, canonical_identity_key(exe))
+        self.assertEqual(calls["count"], 1)
+
+        # Burst of packets within PID_REVALIDATE_INTERVAL_SECONDS skips Process() syscall
+        for dt in (0.001, 0.01, 0.02, 0.03):
+            k = table.exe_key_for_flow(PROTOCOL_TCP, "192.168.1.10", 52000, "1.1.1.1", 443, now=100.0 + dt)
+            self.assertEqual(k, k1)
+        self.assertEqual(calls["count"], 1)
+
+        # After revalidation window, PID reuse is detected and cache updates
+        calls["ct"] = 999.0
+        calls["exe"] = "C:\\Apps\\other.exe"
+        k2 = table.exe_key_for_flow(PROTOCOL_TCP, "192.168.1.10", 52000, "1.1.1.1", 443, now=100.1)
+        self.assertEqual(k2, canonical_identity_key("C:\\Apps\\other.exe"))
+        self.assertEqual(calls["count"], 2)
+
+    def test_write_status_retries_permission_error_and_cleans_temp(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            status_path = os.path.join(td, "status.json")
+            engine = WindivertEngine(
+                store=_FakeStore({}),
+                status_path=status_path,
+                stop_path=os.path.join(td, "stop.flag"),
+                divert_factory=lambda: _FakeDivert(),
+                sleep_fn=lambda _s: None,
+            )
+            real_replace = os.replace
+            attempts = {"n": 0}
+
+            def flaky_replace(src, dst):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise PermissionError("file temporarily locked by GUI")
+                return real_replace(src, dst)
+
+            with patch("speedview.platform.windows.windivert_engine.os.replace", side_effect=flaky_replace):
+                engine._write_status("running")
+
+            self.assertEqual(attempts["n"], 3)
+            self.assertTrue(os.path.isfile(status_path))
+            leftovers = [f for f in os.listdir(td) if f.startswith(".wd_status_")]
+            self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -135,11 +135,19 @@ class WindowsWindivertProvider:
         """Return fresh engine status dict, or None when absent/stale/dead."""
         if not self.status_path or not os.path.isfile(self.status_path):
             return None
-        try:
-            with open(self.status_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return None
+        data = None
+        for attempt in range(3):
+            try:
+                with open(self.status_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                break
+            except PermissionError:
+                if attempt < 2:
+                    self._sleep(0.01 * (attempt + 1))
+                    continue
+                return None
+            except Exception:
+                return None
         if not isinstance(data, dict):
             return None
 
@@ -200,11 +208,13 @@ class WindowsWindivertProvider:
 
         deadline = self._monotonic() + max(1.0, float(timeout))
         last_status: Optional[Dict[str, Any]] = None
+        poll_interval = 0.15
         while self._monotonic() < deadline:
             last_status = self.engine_status()
             if last_status is not None and last_status.get("status") not in ("stopped",):
                 return last_status
-            self._sleep(0.5)
+            self._sleep(poll_interval)
+            poll_interval = min(0.5, poll_interval + 0.05)
 
         detail = ""
         if last_status and last_status.get("error"):
@@ -231,8 +241,10 @@ class WindowsWindivertProvider:
             return False
 
         deadline = self._monotonic() + max(1.0, float(timeout))
+        poll_interval = 0.15
         while self._monotonic() < deadline:
             if self.engine_status() is None:
                 return True
-            self._sleep(0.5)
+            self._sleep(poll_interval)
+            poll_interval = min(0.4, poll_interval + 0.05)
         return False
