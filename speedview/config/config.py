@@ -179,6 +179,8 @@ BANDWIDTH_POLICIES_FILE = os.path.join(CONFIG_DIR, "bandwidth_policies.json")
 FIREWALL_OVERRIDES_FILE = os.path.join(CONFIG_DIR, "firewall_overrides.json")
 WINDIVERT_ENGINE_STATUS_FILE = os.path.join(CONFIG_DIR, "windivert_engine.json")
 WINDIVERT_ENGINE_STOP_FILE = os.path.join(CONFIG_DIR, "windivert_engine.stop")
+RULE_TIMERS_FILE = os.path.join(CONFIG_DIR, "rule_timers.json")
+QUICK_PROFILE_STATE_FILE = os.path.join(CONFIG_DIR, "quick_profile_state.json")
 UPDATE_DIAGNOSTIC_LOG = os.path.join(CONFIG_DIR, "updater.log")
 TEMP_SVG_FILE = "temp_speedometer.svg"
 

@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 CURRENT_SETTINGS_VERSION = 2
 VALID_SPEED_UNITS = ("Mbps", "MB/s", "Kbps")
+VALID_QUICK_PROFILES = ("Normal", "Gaming", "Streaming", "Metered")
+ALLOWED_WINDOW_POSITION_KEYS = ("main", "floating", "firewall", "data_usage", "settings", "test_network")
 
 
 class SettingsError(Exception):
@@ -118,6 +120,8 @@ class Settings:
         "notification_threshold",
         "window_size",
         "window_position",
+        "window_positions",
+        "active_quick_profile",
         "auto_update",
         "last_update_check",
         "update_url",
@@ -152,6 +156,8 @@ class Settings:
 
         self.window_size = None
         self.window_position = None
+        self.window_positions = {}
+        self.active_quick_profile = "Normal"
 
         self.auto_update = DEFAULT_AUTO_UPDATE
         self.last_update_check = 0.0
@@ -264,6 +270,12 @@ class Settings:
             "notification_threshold": int(self.notification_threshold),
             "window_size": self._serialize_qt_geometry(self.window_size),
             "window_position": self._serialize_qt_geometry(self.window_position),
+            "window_positions": {
+                str(k): self._serialize_qt_geometry(v)
+                for k, v in (self.window_positions or {}).items()
+                if k in ALLOWED_WINDOW_POSITION_KEYS and v is not None
+            },
+            "active_quick_profile": str(self.active_quick_profile or "Normal"),
             "auto_update": bool(self.auto_update),
             "last_update_check": float(self.last_update_check or 0.0),
             "update_url": self.update_url,
@@ -374,6 +386,30 @@ class Settings:
         self.window_position = _coerce_pair(
             self.window_position, "window_position", -4000, 4000, strict=strict, default=[100, 100]
         )
+        if self.window_positions is None:
+            self.window_positions = {}
+        elif not isinstance(self.window_positions, dict):
+            if strict:
+                raise ValidationError("window_positions must be a mapping of window keys to [x, y] coordinates.")
+            self.window_positions = {}
+        else:
+            cleaned_positions = {}
+            for w_key, w_pos in self.window_positions.items():
+                if w_key not in ALLOWED_WINDOW_POSITION_KEYS:
+                    if strict:
+                        raise ValidationError(f"Unsupported window_positions key: {w_key}")
+                    continue
+                coerced = _coerce_pair(
+                    w_pos, f"window_positions.{w_key}", -4000, 8000, strict=strict, default=None
+                )
+                if coerced is not None:
+                    cleaned_positions[str(w_key)] = coerced
+            self.window_positions = cleaned_positions
+
+        if self.active_quick_profile not in VALID_QUICK_PROFILES:
+            if strict:
+                raise ValidationError(f"active_quick_profile must be one of {VALID_QUICK_PROFILES}.")
+            self.active_quick_profile = "Normal"
 
         if not self.update_url:
             self.update_url = DEFAULT_UPDATE_URL

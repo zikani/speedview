@@ -6,6 +6,7 @@ from PyQt5.QtGui import QKeySequence
 from speedview.utils.svg_utils import apply_rounded_mask, update_floating_svg
 from speedview.utils.icon_utils import get_app_icon
 from speedview.ui.resources.svg_templates import FLOATING_SVG_TEMPLATE
+from speedview.ui.window_geometry import restore_window_position, save_window_position
 
 
 class FloatingWindow(QWidget):
@@ -57,7 +58,8 @@ class FloatingWindow(QWidget):
         self.svg_widget.setStyleSheet("background: transparent;")
         self.layout.addWidget(self.svg_widget)
         self.svg_widget.mousePressEvent = self.handle_svg_mouse_press
-        self.position_in_corner()
+        if not restore_window_position(self, self.settings, "floating"):
+            self.position_in_corner()
 
     def position_in_corner(self, margin=16):
         """Anchor the floating widget in the bottom-right corner of the primary screen."""
@@ -126,7 +128,8 @@ class FloatingWindow(QWidget):
             pass
 
     def showEvent(self, event):
-        self.position_in_corner()
+        if not restore_window_position(self, self.settings, "floating"):
+            self.position_in_corner()
         super().showEvent(event)
 
     def handle_svg_mouse_press(self, event):
@@ -163,11 +166,14 @@ class FloatingWindow(QWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
+            if self.dragging:
+                save_window_position(self, self.settings, "floating", persist=True)
             self.dragging = False
             event.accept()
 
     def closeEvent(self, event):
         self.update_timer.stop()
+        save_window_position(self, self.settings, "floating", persist=True)
         speed_sig = getattr(self.speed_controller, 'speed_updated', None)
         if speed_sig is not None and hasattr(speed_sig, 'disconnect'):
             try:

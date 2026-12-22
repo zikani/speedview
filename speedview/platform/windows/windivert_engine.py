@@ -108,12 +108,16 @@ class _ConnectionTable:
         self._udp_local_map: Dict[Tuple[str, int], int] = {}
         # pid -> (exe_key, create_time, canon_path, cached_at)
         self._pid_exe: Dict[int, Tuple[str, Optional[float], str, float]] = {}
+        self._exe_paths: Dict[str, str] = {}
         self._built_at = 0.0
         self.conn_enum_errors = 0
         self.pid_lookup_errors = 0
         self.last_enum_error: Optional[str] = None
         self.last_lookup_error: Optional[str] = None
         self._last_rebuild_ok = True
+
+    def get_exe_path(self, exe_key: str) -> str:
+        return self._exe_paths.get(exe_key, "")
 
     @staticmethod
     def _proto_number(conn_type: Any) -> Optional[int]:
@@ -238,6 +242,7 @@ class _ConnectionTable:
             self.last_lookup_error = str(exc)
             return None, "pid_lookup_failed"
 
+        self._exe_paths[exe_key] = canon
         if has_ct and live_ct is not None:
             self._pid_exe[pid] = (exe_key, live_ct, canon, now)
         else:
@@ -334,6 +339,7 @@ class WindivertEngine:
             "conn_enum_errors": 0,
             "pid_lookup_errors": 0,
         }
+        self._app_bytes: Dict[str, Dict[str, Any]] = {}
         self._error: Optional[str] = None
         self._last_rules_load = 0.0
         self._last_status_write = 0.0
@@ -468,6 +474,9 @@ class WindivertEngine:
                 self._divert.send(packet, recalculate_checksum=False)
                 return True
 
+            size = len(getattr(packet, "raw", b"") or b"") or 1
+            self._record_app_bytes(exe_key, direction, size)
+
             dir_caps = self._direction_rules.get(exe_key)
             if not dir_caps:
                 self._divert.send(packet, recalculate_checksum=False)
@@ -479,7 +488,6 @@ class WindivertEngine:
                 return True
 
             bucket = self._buckets.get((exe_key, direction))
-            size = len(getattr(packet, "raw", b"") or b"") or 1
             if bucket is not None and bucket.allow(size, now=now):
                 self._stats["packets_shaped"] += 1
                 self._divert.send(packet, recalculate_checksum=False)
@@ -558,7 +566,34 @@ class WindivertEngine:
             "updated_at": self._wall_time(),
             "rules": rules_out,
             "stats": dict(self._stats),
+            "app_bytes": {k: dict(v) for k, v in self._app_bytes.items()},
         }
+
+    def _record_app_bytes(self, exe_key: str, direction: str, size: int) -> None:
+        entry = self._app_bytes.get(exe_key)
+        if entry is None:
+            pol = self._policies.get(exe_key)
+            exe_path = ""
+            if hasattr(self._conn_table, "get_exe_path"):
+                exe_path = self._conn_table.get_exe_path(exe_key) or ""
+            if not exe_path and pol is not None:
+                exe_path = str(getattr(pol, "executable_path", "") or "")
+            disp = ""
+            if pol is not None:
+                disp = str(getattr(pol, "display_name", "") or "")
+            if not disp and exe_path:
+                disp = os.path.basename(exe_path.replace("\\", "/"))
+            entry = {
+                "recv": 0,
+                "sent": 0,
+                "display_name": disp or exe_key,
+                "executable_path": exe_path,
+            }
+            self._app_bytes[exe_key] = entry
+        if direction == "down":
+            entry["recv"] += int(size)
+        else:
+            entry["sent"] += int(size)
 
     def _write_status(self, status: str) -> None:
         path = self.status_path

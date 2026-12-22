@@ -38,9 +38,12 @@ from speedview.models.firewall_app import (
     canonical_identity_key,
     canonicalize_executable_path,
 )
+from speedview.platform.windows.process_byte_accounting import ProcessByteAccountingService
 from speedview.services.bandwidth_limit_service import BandwidthCapability, BandwidthLimitService
 from speedview.services.firewall_service import FirewallService
+from speedview.services.rule_timer_service import TIMER_PRESETS, RuleTimerService
 from speedview.ui.resources.svg_templates import DATA_USAGE_SVG_TEMPLATE
+from speedview.ui.window_geometry import restore_window_position, save_window_position
 from speedview.utils.icon_utils import get_app_icon
 from speedview.utils.svg_utils import apply_rounded_mask, update_data_usage_svg
 
@@ -228,16 +231,23 @@ class DataUsageDialog(QWidget):
         bandwidth_service: Optional[BandwidthLimitService] = None,
         firewall_service: Optional[FirewallService] = None,
         auto_sync: bool = True,
+        accounting_service: Optional[ProcessByteAccountingService] = None,
+        rule_timer_service: Optional[RuleTimerService] = None,
+        settings=None,
     ):
         super().__init__(parent)
+        self.settings = settings
         self.tracker = tracker or DataUsageTracker()
         self.bandwidth_service = bandwidth_service or BandwidthLimitService(enable_windivert=True)
         self.firewall_service = firewall_service or FirewallService()
+        self.accounting_service = accounting_service
+        self.rule_timer_service = rule_timer_service or RuleTimerService()
         self.mode = "daily"
         self.dragging = False
         self.drag_start_position = None
         self._closing = False
         self._busy = False
+        self._pending_duration_minutes = 0
 
         self._capability = BandwidthCapability(
             supported=False,
@@ -249,6 +259,7 @@ class DataUsageDialog(QWidget):
         self._policies_by_key: Dict[str, BandwidthPolicy] = {}
         self._discovered_apps: List[ApplicationIdentity] = []
         self._latest_usage_rows: List[dict] = []
+        self._displayed_usage_rows: List[dict] = []
         self._selectable_entries: List[dict] = []
         self._bandwidth_panel_visible = False
         self._selected_app_name: Optional[str] = None
@@ -256,6 +267,7 @@ class DataUsageDialog(QWidget):
         self._action_worker: Optional[_BandwidthActionWorker] = None
 
         self.setup_ui()
+        restore_window_position(self, self.settings, "data_usage")
         self.setup_shortcuts()
         self._load_cached_policies()
         self.refresh_display()
@@ -277,14 +289,45 @@ class DataUsageDialog(QWidget):
         self.setStyleSheet(DATA_USAGE_CONTROL_QSS)
 
         self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(10, 8, 10, 10)
-        self.layout.setSpacing(8)
+        self.layout.setContentsMargins(10, 6, 10, 8)
+        self.layout.setSpacing(6)
 
         self.svg_widget = QSvgWidget(self)
-        self.svg_widget.setFixedSize(520, 396)
+        self.svg_widget.setFixedSize(520, 362)
         self.svg_widget.setStyleSheet("background: transparent;")
         self.layout.addWidget(self.svg_widget, 0, Qt.AlignHCenter)
         self.svg_widget.mousePressEvent = self.handle_svg_mouse_press
+
+        # Compact search / sort / accounting-source bar
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(4, 0, 4, 0)
+        toolbar.setSpacing(6)
+
+        self.search_input = QLineEdit(self)
+        self.search_input.setObjectName("usageSearchInput")
+        self.search_input.setPlaceholderText("Search apps...")
+        self.search_input.setFixedHeight(26)
+        self.search_input.textChanged.connect(self.refresh_display)
+        toolbar.addWidget(self.search_input, 1)
+
+        self.sort_combo = QComboBox(self)
+        self.sort_combo.setObjectName("usageSortCombo")
+        self.sort_combo.setFixedHeight(26)
+        self.sort_combo.addItem("Sort: Usage", "usage")
+        self.sort_combo.addItem("Sort: Download ↓", "down")
+        self.sort_combo.addItem("Sort: Upload ↑", "up")
+        self.sort_combo.addItem("Sort: Name", "name")
+        self.sort_combo.currentIndexChanged.connect(self.refresh_display)
+        toolbar.addWidget(self.sort_combo)
+
+        self.accounting_badge = QLabel("Estimated", self)
+        self.accounting_badge.setFixedHeight(24)
+        self.accounting_badge.setStyleSheet(
+            "background-color: #3B2B10; color: #FBBF24; border: 1px solid #7C5A1B; "
+            "border-radius: 5px; padding: 1px 7px; font-size: 9.5px; font-weight: 700;"
+        )
+        toolbar.addWidget(self.accounting_badge)
+        self.layout.addLayout(toolbar)
 
         # Per-Application Bandwidth Control card
         self.control_card = QFrame(self)
@@ -398,13 +441,27 @@ class DataUsageDialog(QWidget):
         ctrl_row.addWidget(self.remove_limit_btn)
         c_layout.addLayout(ctrl_row)
 
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(8)
         self.kill_sockets_checkbox = QCheckBox(
-            "Reset existing active TCP sockets when applying limit",
+            "Reset active TCP sockets on apply",
             self.control_card,
         )
         self.kill_sockets_checkbox.setStyleSheet("color: #CBD5F5; font-size: 10.5px; background: transparent;")
         self.kill_sockets_checkbox.setChecked(True)
-        c_layout.addWidget(self.kill_sockets_checkbox)
+        opts_row.addWidget(self.kill_sockets_checkbox, 1)
+
+        dur_lbl = QLabel("Duration:", self.control_card)
+        dur_lbl.setStyleSheet("color: #CBD5F5; font-size: 10.5px; font-weight: 600; background: transparent;")
+        opts_row.addWidget(dur_lbl)
+
+        self.duration_combo = QComboBox(self.control_card)
+        self.duration_combo.setObjectName("bwDurationCombo")
+        for label, minutes in TIMER_PRESETS:
+            self.duration_combo.addItem(label, minutes)
+        self.duration_combo.setFixedWidth(96)
+        opts_row.addWidget(self.duration_combo)
+        c_layout.addLayout(opts_row)
 
         # Capability / last result line
         self.operation_result_label = QLabel(self._capability.reason, self.control_card)
@@ -751,7 +808,11 @@ class DataUsageDialog(QWidget):
             self._set_busy(False, "Bandwidth limit change cancelled.", is_error=False)
             return
 
-        self._set_busy(True, f"Applying {formatted} ({selected_dir}) policy to {entry['display_name']}...")
+        self._pending_duration_minutes = (
+            int(self.duration_combo.currentData() or 0) if hasattr(self, "duration_combo") else 0
+        )
+        timer_suffix = f" for {self._pending_duration_minutes}m" if self._pending_duration_minutes > 0 else ""
+        self._set_busy(True, f"Applying {formatted} ({selected_dir}){timer_suffix} policy to {entry['display_name']}...")
         worker = _BandwidthActionWorker(
             bw_service=self.bandwidth_service,
             action="apply",
@@ -798,28 +859,74 @@ class DataUsageDialog(QWidget):
 
         if action == "apply" and policy is not None:
             self._policies_by_key[key] = policy
+            if self.rule_timer_service is not None:
+                self.rule_timer_service.set_timer(
+                    "throttle",
+                    executable_path,
+                    policy.display_name,
+                    self._pending_duration_minutes,
+                )
+            timer_note = f" (auto-clears in {self._pending_duration_minutes}m)" if self._pending_duration_minutes > 0 else ""
+            self._pending_duration_minutes = 0
             self._rebuild_selectable_apps()
             rate_txt = format_bandwidth_limit(policy.limit_kbps, policy.limit_value, policy.limit_unit)
             if policy.state == BandwidthPolicyState.DEGRADED:
                 self._set_busy(
                     False,
-                    f"Degraded {self._direction_label()} limit for {policy.display_name} ({rate_txt}): "
+                    f"Degraded {self._direction_label()} limit for {policy.display_name} ({rate_txt}){timer_note}: "
                     f"{policy.last_error or 'unattributed flows fail open.'}",
                     is_error=True,
                 )
             else:
                 self._set_busy(
                     False,
-                    f"Active {self._direction_label()} limit verified for {policy.display_name}: {rate_txt}.",
+                    f"Active {self._direction_label()} limit verified for {policy.display_name}: {rate_txt}{timer_note}.",
                     is_error=False,
                 )
         elif action == "remove":
             self._policies_by_key.pop(key, None)
+            if self.rule_timer_service is not None:
+                self.rule_timer_service.cancel_timer("throttle", executable_path)
             self._rebuild_selectable_apps()
             self._set_busy(False, "Removed SpeedView QoS bandwidth limit cleanly.", is_error=False)
         else:
             self._set_busy(False, "Policy state updated.", is_error=False)
         self._update_selected_app_details()
+
+    def _collect_live_rates_by_name(self) -> Dict[str, dict]:
+        if self.accounting_service is None:
+            return {}
+        out: Dict[str, dict] = {}
+        for info in self.accounting_service.get_live_rates().values():
+            disp = str(info.get("display_name") or "").strip().lower()
+            if disp:
+                out[disp] = info
+        return out
+
+    def _filter_and_sort_rows(self, rows: List[dict], live_rates: Dict[str, dict]) -> List[dict]:
+        query = self.search_input.text().strip().lower() if hasattr(self, "search_input") else ""
+        filtered = [
+            r for r in rows
+            if not query
+            or query in str(r.get("app") or "").lower()
+            or query in str(r.get("executable_path") or "").lower()
+        ]
+        sort_key = self.sort_combo.currentData() if hasattr(self, "sort_combo") else "usage"
+        if sort_key == "name":
+            filtered.sort(key=lambda r: str(r.get("app") or "").lower())
+        elif sort_key == "down":
+            filtered.sort(
+                key=lambda r: float((live_rates.get(str(r.get("app") or "").strip().lower()) or {}).get("down_bps", 0.0)),
+                reverse=True,
+            )
+        elif sort_key == "up":
+            filtered.sort(
+                key=lambda r: float((live_rates.get(str(r.get("app") or "").strip().lower()) or {}).get("up_bps", 0.0)),
+                reverse=True,
+            )
+        else:
+            filtered.sort(key=lambda r: int(r.get("bytes", 0) or 0), reverse=True)
+        return filtered
 
     def refresh_display(self):
         daily_total, daily_rows = self.tracker.get_daily_usage()
@@ -827,13 +934,33 @@ class DataUsageDialog(QWidget):
         rows = daily_rows if self.mode == "daily" else monthly_rows
         self._latest_usage_rows = list(rows)
 
+        summary = DataUsageTracker.summarize_rows_accounting(rows)
+        if hasattr(self, "accounting_badge"):
+            self.accounting_badge.setText(summary["label"])
+            if summary["exact"]:
+                self.accounting_badge.setStyleSheet(
+                    "background-color: #0D3B32; color: #2EE6A6; border: 1px solid #1D6E5C; "
+                    "border-radius: 5px; padding: 1px 7px; font-size: 9.5px; font-weight: 700;"
+                )
+            else:
+                self.accounting_badge.setStyleSheet(
+                    "background-color: #3B2B10; color: #FBBF24; border: 1px solid #7C5A1B; "
+                    "border-radius: 5px; padding: 1px 7px; font-size: 9.5px; font-weight: 700;"
+                )
+
+        live_rates = self._collect_live_rates_by_name()
+        displayed_rows = self._filter_and_sort_rows(rows, live_rates)
+        self._displayed_usage_rows = displayed_rows
+
         svg_content = update_data_usage_svg(
             DATA_USAGE_SVG_TEMPLATE,
             daily_total_str=format_bytes(daily_total),
             monthly_total_str=format_bytes(monthly_total),
-            rows=rows,
+            rows=displayed_rows,
             mode=self.mode,
             selected_app=self._selected_app_name if self._bandwidth_panel_visible else None,
+            live_rates=live_rates,
+            accounting_label=summary["label"],
         )
         try:
             self.svg_widget.load(QByteArray(svg_content.encode("utf-8")))
@@ -894,10 +1021,11 @@ class DataUsageDialog(QWidget):
             return
 
         # Clicking an app row inside the SVG usage table reveals bandwidth controls for that app
-        if 34 <= svg_x <= 486 and 208 <= svg_y <= 411 and self._latest_usage_rows:
+        rows_for_hit = self._displayed_usage_rows or self._latest_usage_rows
+        if 34 <= svg_x <= 486 and 208 <= svg_y <= 411 and rows_for_hit:
             row_idx = int((svg_y - 208) // 29)
-            if 0 <= row_idx < len(self._latest_usage_rows[:7]):
-                clicked_app = self._latest_usage_rows[row_idx].get("app", "")
+            if 0 <= row_idx < len(rows_for_hit[:7]):
+                clicked_app = rows_for_hit[row_idx].get("app", "")
                 self._selected_app_name = clicked_app
                 self.select_app_by_name(clicked_app)
                 self.show_bandwidth_panel()
@@ -916,6 +1044,8 @@ class DataUsageDialog(QWidget):
             event.accept()
 
     def mouseReleaseEvent(self, event):
+        if self.dragging:
+            save_window_position(self, self.settings, "data_usage", persist=True)
         self.dragging = False
         event.accept()
 
@@ -928,6 +1058,7 @@ class DataUsageDialog(QWidget):
     def closeEvent(self, event):
         self._closing = True
         self.refresh_timer.stop()
+        save_window_position(self, self.settings, "data_usage", persist=True)
         for worker in (self._sync_worker, self._action_worker):
             if worker is not None and worker.isRunning():
                 worker.wait(2500)

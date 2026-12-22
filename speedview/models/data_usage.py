@@ -34,6 +34,9 @@ class DataUsageTracker:
     SCHEMA_VERSION = 2
     ATTRIBUTION_METHOD = "estimated_socket_count"
     ATTRIBUTION_LABEL = "Estimated (active socket count share)"
+    EXACT_ETW_METHOD = "windows_etw_kernel_network"
+    EXACT_WINDIVERT_METHOD = "windivert_packet_count"
+    EXACT_METHODS = (EXACT_ETW_METHOD, EXACT_WINDIVERT_METHOD)
 
     def __init__(self, db_path=None):
         if db_path is None:
@@ -251,6 +254,64 @@ class DataUsageTracker:
             conn.commit()
             self._apply_restrictive_permissions()
 
+    def record_exact_process_bytes(self, records, attribution_method=None, now=None):
+        """Persist exact per-process byte deltas from ETW or WinDivert packet counters.
+
+        `records` is a mapping `{key: {"recv": int, "sent": int, "display_name": str, "executable_path": str}}`.
+        """
+        if not isinstance(records, dict) or not records:
+            return
+        method = str(attribution_method or self.EXACT_ETW_METHOD)
+        if method not in self.EXACT_METHODS:
+            raise ValueError(f"Unsupported exact attribution method: {method}")
+
+        dt = now or datetime.datetime.now()
+        date_str = dt.strftime("%Y-%m-%d")
+        month_str = dt.strftime("%Y-%m")
+
+        rows = []
+        for key, rec in records.items():
+            if not isinstance(rec, dict):
+                continue
+            r = max(0, int(rec.get("recv", 0) or 0))
+            s = max(0, int(rec.get("sent", 0) or 0))
+            if r == 0 and s == 0:
+                continue
+            exe_path = canonicalize_executable_path(rec.get("executable_path")) or ""
+            app_name = str(rec.get("display_name") or "").strip()
+            if not app_name and exe_path:
+                app_name = os.path.basename(exe_path.replace("\\", "/"))
+            if not app_name:
+                app_name = str(key)
+            rows.append((date_str, month_str, app_name, r, s, method, exe_path))
+
+        if not rows:
+            return
+
+        with self._lock:
+            conn = self._get_conn()
+            conn.executemany(
+                """
+                INSERT INTO app_usage (date, month, app_name, bytes_recv, bytes_sent, attribution_method, executable_path)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(date, app_name) DO UPDATE SET
+                    bytes_recv = bytes_recv + excluded.bytes_recv,
+                    bytes_sent = bytes_sent + excluded.bytes_sent,
+                    attribution_method = excluded.attribution_method,
+                    executable_path = CASE
+                        WHEN excluded.executable_path != '' THEN excluded.executable_path
+                        ELSE app_usage.executable_path
+                    END
+                """,
+                rows,
+            )
+            conn.commit()
+            self._apply_restrictive_permissions()
+
+    def get_active_network_apps_snapshot(self):
+        """Public helper returning ({app_name: socket_weight}, {app_name: canonical_exe_path})."""
+        return self._get_active_network_apps_with_paths()
+
     def get_daily_usage(self, date_str=None):
         """Return (total_bytes, rows) for a given day (defaults to today)."""
         if date_str is None:
@@ -276,7 +337,7 @@ class DataUsageTracker:
                     "date": row[4],
                     "attribution_method": row[5],
                     "executable_path": row[6] or None,
-                    "estimated": True,
+                    "estimated": (row[5] or self.ATTRIBUTION_METHOD) not in self.EXACT_METHODS,
                 }
                 for row in cur.fetchall()
             ]
@@ -316,13 +377,28 @@ class DataUsageTracker:
                     "date": row[4],
                     "attribution_method": row[5],
                     "executable_path": row[6] or None,
-                    "estimated": True,
+                    "estimated": (row[5] or self.ATTRIBUTION_METHOD) not in self.EXACT_METHODS,
                 }
                 for row in cur.fetchall()
             ]
 
         total_bytes = sum(r["bytes"] for r in rows)
         return total_bytes, rows
+
+    @classmethod
+    def summarize_rows_accounting(cls, rows):
+        """Return whether usage rows are exact, mixed, or estimated."""
+        if not rows:
+            return {"exact": False, "label": "Estimated"}
+        methods = {r.get("attribution_method") or cls.ATTRIBUTION_METHOD for r in rows}
+        exact_only = methods.issubset(set(cls.EXACT_METHODS))
+        if exact_only:
+            if cls.EXACT_ETW_METHOD in methods:
+                return {"exact": True, "label": "Exact • ETW"}
+            return {"exact": True, "label": "Exact • WinDivert"}
+        if methods.intersection(set(cls.EXACT_METHODS)):
+            return {"exact": False, "label": "Mixed (Exact + Estimated)"}
+        return {"exact": False, "label": "Estimated"}
 
     def clear_usage(self):
         """Clear stored usage history."""

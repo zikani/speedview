@@ -38,8 +38,15 @@ from speedview.controllers.network_controller import NetworkController
 from speedview.controllers.speed_controller import SpeedController
 from speedview.models.settings import Settings
 from speedview.models.data_usage import DataUsageTracker
+from speedview.platform.windows.process_byte_accounting import (
+    MODE_ESTIMATED_FALLBACK,
+    ProcessByteAccountingService,
+)
 from speedview.services.bandwidth_limit_service import BandwidthLimitService
 from speedview.services.firewall_service import FirewallService
+from speedview.services.quick_profile_service import QuickProfileService
+from speedview.services.rule_timer_service import RuleTimerService
+from speedview.ui.window_geometry import restore_window_position, save_window_position
 from speedview.update.updater import UpdateChecker
 from speedview.utils.icon_utils import get_app_icon
 from .update_dialog import UpdateDialog
@@ -62,6 +69,9 @@ class MainWindow(QWidget):
         data_usage_tracker=None,
         firewall_service=None,
         bandwidth_service=None,
+        accounting_service=None,
+        rule_timer_service=None,
+        quick_profile_service=None,
     ):
         super().__init__()
         self.settings = settings or Settings()
@@ -72,6 +82,9 @@ class MainWindow(QWidget):
         self.data_usage_tracker = data_usage_tracker or DataUsageTracker()
         self.firewall_service = firewall_service or FirewallService()
         self.bandwidth_service = bandwidth_service or BandwidthLimitService(enable_windivert=True)
+        self.accounting_service = accounting_service or ProcessByteAccountingService()
+        self.rule_timer_service = rule_timer_service or RuleTimerService()
+        self.quick_profile_service = quick_profile_service or QuickProfileService(settings=self.settings)
         self.floating_window = None
         self._firewall_window = None
         self._test_dialog = None
@@ -118,6 +131,11 @@ class MainWindow(QWidget):
         QTimer.singleShot(2500, self.start_background_update_check)
         QTimer.singleShot(1200, self._start_background_bandwidth_reconcile)
 
+        self._expiring_timers = False
+        self.housekeeping_timer = QTimer(self)
+        self.housekeeping_timer.timeout.connect(self._check_expired_rule_timers)
+        self.housekeeping_timer.start(5000)
+
         self.update_display()
 
         if self.settings.is_floating:
@@ -143,6 +161,28 @@ class MainWindow(QWidget):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _check_expired_rule_timers(self):
+        if self._force_quit or self._expiring_timers or self.rule_timer_service is None:
+            return
+        self._expiring_timers = True
+
+        def _worker():
+            try:
+                if self._force_quit:
+                    return
+                expired = self.rule_timer_service.expire_due(
+                    firewall_service=self.firewall_service,
+                    bandwidth_service=self.bandwidth_service,
+                )
+                if expired:
+                    logging.info("Expired %d temporary rule timer(s).", len(expired))
+            except Exception as exc:
+                logging.debug("Rule timer expiry check skipped: %s", exc)
+            finally:
+                self._expiring_timers = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def setup_ui(self):
         """Initialize the frameless translucent SVG user interface (no menu bar or box background)."""
         logging.info("Starting setup_ui in MainWindow...")
@@ -164,8 +204,7 @@ class MainWindow(QWidget):
         self.layout.addWidget(self.svg_widget)
         self.svg_widget.mousePressEvent = self.handle_svg_click
 
-        if isinstance(self.settings.window_position, (list, tuple)) and len(self.settings.window_position) == 2:
-            self.move(int(self.settings.window_position[0]), int(self.settings.window_position[1]))
+        restore_window_position(self, self.settings, "main")
 
         self.current_svg_template = MAIN_SVG_TEMPLATE
         logging.info("Finished setup_ui in MainWindow.")
@@ -248,10 +287,38 @@ class MainWindow(QWidget):
             self.toggle_float_mode(force=True)
 
     def on_bytes_transferred(self, delta_recv, delta_sent):
-        """Persist estimated byte deltas to DataUsageTracker and refresh open DataUsageDialog."""
+        """Persist exact Windows per-process bytes when available, or estimated socket-share deltas."""
         if self._force_quit or self.data_usage_tracker is None:
             return
-        self.data_usage_tracker.record_traffic(delta_recv, delta_sent)
+        used_exact = False
+        if self.accounting_service is not None:
+            try:
+                mode, method, exact_deltas = self.accounting_service.sample_deltas()
+                if mode != MODE_ESTIMATED_FALLBACK:
+                    used_exact = True
+                    if exact_deltas:
+                        self.data_usage_tracker.record_exact_process_bytes(
+                            exact_deltas,
+                            attribution_method=method,
+                        )
+            except Exception as exc:
+                logging.debug("Exact byte accounting sample failed (falling back): %s", exc)
+
+        if not used_exact:
+            self.data_usage_tracker.record_traffic(delta_recv, delta_sent)
+            if self.accounting_service is not None and hasattr(self.data_usage_tracker, "get_active_network_apps_snapshot"):
+                try:
+                    interval = max(0.25, float(getattr(self.settings, "update_interval", 1.0) or 1.0))
+                    weights, paths = self.data_usage_tracker.get_active_network_apps_snapshot()
+                    self.accounting_service.record_estimated_rates(
+                        total_down_bps=float(delta_recv or 0) / interval,
+                        total_up_bps=float(delta_sent or 0) / interval,
+                        active_weights=weights,
+                        app_paths=paths,
+                    )
+                except Exception:
+                    pass
+
         if self._is_alive(self._usage_dialog) and self._usage_dialog.isVisible():
             self._usage_dialog.refresh_display()
 
@@ -480,6 +547,8 @@ class MainWindow(QWidget):
             event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent):
+        if self.is_dragging:
+            save_window_position(self, self.settings, "main", persist=True)
         self.is_dragging = False
         event.accept()
 
@@ -518,6 +587,10 @@ class MainWindow(QWidget):
         self._firewall_window = FirewallWindow(
             firewall_service=self.firewall_service,
             bandwidth_service=self.bandwidth_service,
+            accounting_service=self.accounting_service,
+            rule_timer_service=self.rule_timer_service,
+            quick_profile_service=self.quick_profile_service,
+            settings=self.settings,
             parent=None,
         )
         self._firewall_window.show()
@@ -531,6 +604,9 @@ class MainWindow(QWidget):
                 tracker=self.data_usage_tracker,
                 bandwidth_service=self.bandwidth_service,
                 firewall_service=self.firewall_service,
+                accounting_service=self.accounting_service,
+                rule_timer_service=self.rule_timer_service,
+                settings=self.settings,
                 parent=None,
             )
             self._usage_dialog.closed.connect(self._on_child_closed_open_float)
@@ -726,6 +802,7 @@ class MainWindow(QWidget):
 
     def closeEvent(self, event):
         """Honor close_to_tray setting; shut down workers, timers, and SQLite tracker on exit."""
+        save_window_position(self, self.settings, "main", persist=False)
         self.settings.window_size = [self.width(), self.height()]
         self.settings.window_position = [self.x(), self.y()]
         try:
@@ -754,6 +831,11 @@ class MainWindow(QWidget):
                 self.update_timer.stop()
             except RuntimeError:
                 pass
+        if hasattr(self, 'housekeeping_timer'):
+            try:
+                self.housekeeping_timer.stop()
+            except RuntimeError:
+                pass
 
         self._disconnect_test_signals()
 
@@ -777,6 +859,12 @@ class MainWindow(QWidget):
 
         if self._update_thread is not None and self._update_thread.is_alive():
             self._update_thread.join(timeout=1.5)
+
+        if self.accounting_service is not None and hasattr(self.accounting_service, 'shutdown'):
+            try:
+                self.accounting_service.shutdown()
+            except Exception as e:
+                logging.warning("Error shutting down accounting service: %s", e)
 
         if self.data_usage_tracker is not None and hasattr(self.data_usage_tracker, 'close'):
             try:

@@ -339,14 +339,29 @@ def update_floating_svg(svg_template, speed, signal_strength, connection_type=No
     return updated_svg
 
 
-def update_data_usage_svg(svg_template, daily_total_str, monthly_total_str, rows, mode="daily", selected_app=None):
-    """Update DATA_USAGE_SVG_TEMPLATE with real daily/monthly totals and App | Data | Date rows."""
+def update_data_usage_svg(
+    svg_template,
+    daily_total_str,
+    monthly_total_str,
+    rows,
+    mode="daily",
+    selected_app=None,
+    live_rates=None,
+    accounting_label=None,
+):
+    """Update DATA_USAGE_SVG_TEMPLATE with real daily/monthly totals, live rates, and App | Data | Date rows."""
     from speedview.models.data_usage import format_bytes
+    from speedview.platform.windows.process_byte_accounting import format_rate_bps
 
-    subtitle = "Daily Breakdown (Estimated)" if mode == "daily" else "Monthly Breakdown (Estimated)"
+    label_suffix = str(accounting_label or "Estimated")
+    subtitle = (
+        f"Daily Breakdown ({label_suffix})"
+        if mode == "daily"
+        else f"Monthly Breakdown ({label_suffix})"
+    )
     updated = re.sub(
         r'<text id="usageModeSubtitle".*?>.*?</text>',
-        f'<text id="usageModeSubtitle" x="158" y="34" font-size="12" font-weight="500" fill="#6FA8C0">{subtitle}</text>',
+        f'<text id="usageModeSubtitle" x="158" y="34" font-size="12" font-weight="500" fill="#6FA8C0">{escape(subtitle)}</text>',
         svg_template,
     )
     updated = re.sub(
@@ -381,6 +396,7 @@ def update_data_usage_svg(svg_template, daily_total_str, monthly_total_str, rows
     updated = re.sub(r'<g id="usageTabs">.*?</g>', tabs_block, updated, flags=re.DOTALL)
 
     selected_norm = str(selected_app or "").strip().lower()
+    rates_map = live_rates if isinstance(live_rates, dict) else {}
     row_elements = []
     if not rows:
         row_elements.append(
@@ -395,18 +411,34 @@ def update_data_usage_svg(svg_template, daily_total_str, monthly_total_str, rows
             raw_app_name = str(row.get("app", "Unknown"))
             is_selected = bool(selected_norm and raw_app_name.strip().lower() == selected_norm)
             app_name = raw_app_name
-            if len(app_name) > 22:
-                app_name = app_name[:21] + "…"
+            if len(app_name) > 19:
+                app_name = app_name[:18] + "…"
             data_str = format_bytes(row.get("bytes", 0))
             date_str = str(row.get("date", ""))
             bar_w = max(4.0, (row.get("bytes", 0) / max_bytes) * 165.0)
             bg_fill = "#162A44" if is_selected else ("#111B2E" if idx % 2 == 0 else "#0B121A")
             stroke_attr = ' stroke="#22D3EE" stroke-width="1" stroke-opacity="0.85"' if is_selected else ""
 
+            rate_info = rates_map.get(raw_app_name.strip().lower())
+            rate_text = ""
+            if isinstance(rate_info, dict):
+                d_bps = float(rate_info.get("down_bps", 0.0) or 0.0)
+                u_bps = float(rate_info.get("up_bps", 0.0) or 0.0)
+                if d_bps >= 1.0 or u_bps >= 1.0:
+                    rate_text = f"↓{format_rate_bps(d_bps)} ↑{format_rate_bps(u_bps)}"
+
+            rate_svg = ""
+            if rate_text:
+                rate_svg = (
+                    f'    <text x="256" y="{y_text}" text-anchor="end" font-size="9.5" '
+                    f'font-weight="600" fill="#7DD3FC">{escape(rate_text)}</text>\n'
+                )
+
             row_elements.append(
                 f'    <rect x="34" y="{y_top}" width="452" height="25" rx="6" fill="{bg_fill}"{stroke_attr}/>\n'
                 f'    <rect x="46" y="{y_top + 21}" width="{bar_w:.1f}" height="2" rx="1" fill="url(#usageArcGradient)" opacity="0.8"/>\n'
                 f'    <text x="46" y="{y_text}" font-size="12" font-weight="500" fill="#F2F6FF">{escape(app_name)}</text>\n'
+                f'{rate_svg}'
                 f'    <text x="332" y="{y_text}" text-anchor="end" font-size="12" font-weight="700" fill="#22D3EE">{escape(data_str)}</text>\n'
                 f'    <text x="474" y="{y_text}" text-anchor="end" font-size="11" fill="#8FA3C9">{escape(date_str)}</text>'
             )
