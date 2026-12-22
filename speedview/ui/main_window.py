@@ -632,7 +632,10 @@ class MainWindow(QWidget):
 
         self._test_dialog = TestNetworkDialog(self)
         self._test_dialog.closed.connect(self._on_child_closed_open_float)
-        self._test_dialog.set_status("Running speed test...")
+        if hasattr(self._test_dialog, 'reset_for_test'):
+            self._test_dialog.reset_for_test("Running speed test...")
+        else:
+            self._test_dialog.set_status("Running speed test...")
         self._test_dialog.show()
         self._test_dialog.raise_()
         self._test_dialog.activateWindow()
@@ -709,7 +712,17 @@ class MainWindow(QWidget):
             if download_speed == 0 and upload_speed == 0:
                 self._test_dialog.show_failure()
             else:
-                self._test_dialog.show_results(download_speed, upload_speed)
+                dl_b = int(getattr(self.network_controller, 'last_download_bytes', 0) or 0)
+                ul_b = int(getattr(self.network_controller, 'last_upload_bytes', 0) or 0)
+                detail = None
+                if dl_b > 0 and ul_b > 0:
+                    provider = getattr(self.network_controller, 'last_test_provider', None)
+                    prefix = "fast.com • " if provider == "fast.com" else ""
+                    detail = f"{prefix}DL {dl_b / (1024 * 1024):.1f} MB • UL {ul_b / (1024 * 1024):.1f} MB"
+                try:
+                    self._test_dialog.show_results(download_speed, upload_speed, detail=detail)
+                except TypeError:
+                    self._test_dialog.show_results(download_speed, upload_speed)
         self._disconnect_test_signals()
 
     def _on_test_dialog_partial(self, download_speed, upload_speed, warning_msg):

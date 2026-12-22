@@ -199,35 +199,45 @@ def update_test_network_svg(svg_template, status, download, upload):
 
     title = "Network Speed Test"
     display_status = raw_status
+    is_active = False
     if "Partial" in raw_status or ("Upload" in raw_status and "Failed" in raw_status):
         title = "Partial Result"
     elif "Complete" in raw_status:
         title = "Test Complete!"
         if raw_status == "Test Complete!":
             display_status = "Speed test finished"
+        elif raw_status.startswith("Test Complete! "):
+            display_status = raw_status[len("Test Complete! "):].strip()
     elif "Failed" in raw_status or "error" in raw_status.lower():
         title = "Test Failed"
         if raw_status == "Test Failed":
             display_status = "Check connection and try again"
-    elif any(k in raw_status for k in ("Running", "Testing", "Downloading", "Uploading", "Connecting")):
+    elif any(k in raw_status for k in ("Running", "Testing", "Downloading", "Uploading", "Connecting", "Contacting", "Uploaded")):
         title = "Testing Network Speed..."
+        is_active = True
 
-    if len(display_status) > 36:
-        display_status = display_status[:35] + "…"
+    if len(display_status) > 42:
+        display_status = display_status[:41] + "…"
+    status_font_size = 11.5 if len(display_status) > 32 else 13
     safe_status = escape(display_status)
 
-    # Scale progress bars up to 160px (100 Mbps reference, capped at 160px)
-    dl_width = min(160.0, (dl / 100.0) * 160.0) if dl > 0 else 0.0
-    ul_width = min(160.0, (ul / 100.0) * 160.0) if ul > 0 else 0.0
+    # Scale progress bars proportionally up to 160px (100 Mbps baseline, expands for faster links)
+    bar_scale = max(100.0, dl, ul)
+    dl_width = min(160.0, (dl / bar_scale) * 160.0) if dl > 0 else 0.0
+    ul_width = min(160.0, (ul / bar_scale) * 160.0) if ul > 0 else 0.0
+
+    updated_svg = svg_template
+    if not is_active:
+        updated_svg = re.sub(r'\s*<animateTransform[^>]*/>', '', updated_svg)
 
     updated_svg = re.sub(
         r'<text id="testTitle".*?>.*?</text>',
         f'<text id="testTitle" x="150" y="72" font-size="18" font-weight="700" fill="#F2F6FF" text-anchor="middle">{title}</text>',
-        svg_template,
+        updated_svg,
     )
     updated_svg = re.sub(
         r'<text id="testStatus".*?>.*?</text>',
-        f'<text id="testStatus" x="150" y="186" font-size="13" fill="#8FA3C9" text-anchor="middle">{safe_status}</text>',
+        f'<text id="testStatus" x="150" y="186" font-size="{status_font_size}" fill="#8FA3C9" text-anchor="middle">{safe_status}</text>',
         updated_svg,
     )
     updated_svg = re.sub(

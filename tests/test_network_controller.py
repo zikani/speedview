@@ -386,6 +386,225 @@ class TestNetworkController(unittest.TestCase):
         self.assertEqual(nc.get_cached_interface_details(), details)
         nc.stop()
 
+    def test_real_speed_test_headers_uncompressible_upload_and_no_buffer_spikes(self):
+        captured_get_headers = []
+        captured_post_headers = []
+        captured_upload_body = []
+        payload = b"X" * (256 * 1024)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                captured_get_headers.append(dict(self.headers))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                captured_post_headers.append(dict(self.headers))
+                length = int(self.headers.get("Content-Length", "0"))
+                captured_upload_body.append(self.rfile.read(length))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"OK")
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            nc = NetworkController()
+            events = []
+            dl, ul = nc.measure_file_speed(
+                download_urls=[f"http://127.0.0.1:{port}/dl.bin"],
+                upload_urls=[f"http://127.0.0.1:{port}/ul"],
+                upload_size_bytes=128 * 1024,
+                progress_callback=lambda s, d, u: events.append((s, d, u)),
+            )
+            self.assertGreater(dl, 0.0)
+            self.assertGreater(ul, 0.0)
+            self.assertEqual(nc.last_download_bytes, len(payload))
+            self.assertEqual(nc.last_upload_bytes, 128 * 1024)
+            self.assertEqual(nc.last_test_server, "127.0.0.1")
+            self.assertEqual(nc.last_upload_server, "127.0.0.1")
+
+            self.assertEqual(captured_get_headers[0].get("Accept-Encoding"), "identity")
+            self.assertEqual(captured_post_headers[0].get("Accept-Encoding"), "identity")
+            body = captured_upload_body[0]
+            self.assertEqual(len(body), 128 * 1024)
+            self.assertNotEqual(body, b"\x55" * len(body))
+            self.assertGreater(len(set(body[:1024])), 100)
+
+            # In-flight upload progress events must NOT emit fake RAM-buffer speeds before server ACK
+            inflight_ul_speeds = [u for s, _, u in events if s.startswith("Uploading ")]
+            self.assertTrue(all(u == 0.0 for u in inflight_ul_speeds))
+            nc.stop()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_default_endpoints_and_svg_spinner_state(self):
+        from speedview.ui.resources.svg_templates import TEST_NETWORK_SVG
+        from speedview.utils.svg_utils import update_test_network_svg
+
+        self.assertFalse(any("hetzner.com/10MB.bin" in u for u in NetworkController.DEFAULT_DOWNLOAD_URLS))
+        self.assertIn("https://speed.cloudflare.com/__up", NetworkController.DEFAULT_UPLOAD_URLS)
+
+        active_svg = update_test_network_svg(TEST_NETWORK_SVG, "Downloading 3.2 MB (speed.cloudflare.com)...", 45.0, 0.0)
+        self.assertIn("<animateTransform", active_svg)
+        self.assertIn("Testing Network Speed...", active_svg)
+
+        done_svg = update_test_network_svg(TEST_NETWORK_SVG, "Test Complete! DL 23.8 MB • UL 4.0 MB", 240.0, 120.0)
+        self.assertNotIn("<animateTransform", done_svg)
+        self.assertIn("DL 23.8 MB • UL 4.0 MB", done_svg)
+        self.assertIn('id="downloadBar" x="70" y="226" width="160.0"', done_svg)
+        self.assertIn('id="uploadBar" x="70" y="256" width="80.0"', done_svg)
+
+    def test_fast_com_token_discovery_and_target_filtering(self):
+        class FakeResp:
+            def __init__(self, text="", json_data=None, status_code=200):
+                self.text = text
+                self._json = json_data
+                self.status_code = status_code
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self):
+                return self._json
+
+        class FakeSession:
+            def __init__(self):
+                self.headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, params=None, timeout=None):
+                if url == NetworkController.FAST_COM_HOME_URL:
+                    return FakeResp(text='<script src="/app-abc123.js"></script>')
+                if url == "https://fast.com/app-abc123.js":
+                    return FakeResp(text='var cfg={token:"TestTokenXYZ123"};')
+                if url == NetworkController.FAST_COM_API_URL:
+                    assert params["token"] == "TestTokenXYZ123"
+                    return FakeResp(json_data={
+                        "client": {"location": {"city": "London", "country": "GB"}},
+                        "targets": [
+                            {
+                                "url": "https://oca1.example.nflxvideo.net/speedtest?t=1",
+                                "location": {"city": "Slough", "country": "GB"},
+                            },
+                            {
+                                "url": "http://insecure.example.com/speedtest",
+                                "location": {"city": "Bad", "country": "XX"},
+                            },
+                        ],
+                    })
+                raise AssertionError(f"Unexpected URL: {url}")
+
+        nc = NetworkController()
+        with patch("speedview.controllers.network_controller.requests.Session", FakeSession):
+            targets, client = nc._fetch_fast_com_targets(url_count=2)
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["label"], "fast.com (Slough, GB)")
+        self.assertEqual(client["location"]["city"], "London")
+        self.assertEqual(nc._fast_token, "TestTokenXYZ123")
+        nc.stop()
+
+    def test_fast_com_measure_and_fallback(self):
+        dl_chunk = b"Z" * (128 * 1024)
+        captured_uploads = []
+
+        class FakeResp:
+            def __init__(self, chunks=(), content=b"", status_code=200):
+                self._chunks = chunks
+                self.content = content
+                self.status_code = status_code
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def iter_content(self, chunk_size=65536):
+                for c in self._chunks:
+                    yield c
+
+        class FakeSession:
+            fail_upload = False
+
+            def __init__(self):
+                self.headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, stream=False, timeout=None):
+                return FakeResp(chunks=[dl_chunk, dl_chunk])
+
+            def post(self, url, data=None, timeout=None):
+                if self.fail_upload:
+                    return FakeResp(status_code=503)
+                body = b"".join(iter(lambda: data.read(65536), b""))
+                captured_uploads.append((url, body))
+                return FakeResp(content=b"")
+
+        fake_targets = [
+            {"url": "https://oca1.nflxvideo.net/speedtest?t=1", "host": "oca1.nflxvideo.net", "location": {"city": "Slough", "country": "GB"}, "label": "fast.com (Slough, GB)"},
+            {"url": "https://oca2.nflxvideo.net/speedtest?t=2", "host": "oca2.nflxvideo.net", "location": {"city": "London", "country": "GB"}, "label": "fast.com (London, GB)"},
+        ]
+        nc = NetworkController()
+        events = []
+        with patch.object(nc, "_fetch_fast_com_targets", return_value=(fake_targets, {"city": "London"})), \
+             patch("speedview.controllers.network_controller.requests.Session", FakeSession):
+            dl, ul = nc.measure_fast_com_speed(
+                upload_chunk_bytes=64 * 1024,
+                max_phase_seconds=2.0,
+                progress_callback=lambda s, d, u: events.append((s, d, u)),
+            )
+        self.assertGreater(dl, 0.0)
+        self.assertGreater(ul, 0.0)
+        self.assertEqual(nc.last_test_provider, "fast.com")
+        self.assertEqual(nc.last_test_status, "complete")
+        self.assertEqual(nc.last_download_bytes, 4 * len(dl_chunk))
+        self.assertEqual(nc.last_upload_bytes, 2 * 64 * 1024)
+        self.assertEqual(len(captured_uploads), 2)
+        self.assertGreater(len(set(captured_uploads[0][1][:512])), 100)
+        first_acked_idx = next(i for i, (s, _, _) in enumerate(events) if s.startswith("Uploaded "))
+        self.assertTrue(all(u == 0.0 for s, _, u in events[:first_acked_idx] if s.startswith("Uploading ")))
+
+        # Upload failure marks partial honestly
+        FakeSession.fail_upload = True
+        with patch.object(nc, "_fetch_fast_com_targets", return_value=(fake_targets, None)), \
+             patch("speedview.controllers.network_controller.requests.Session", FakeSession):
+            dl_p, ul_p = nc.measure_fast_com_speed(upload_chunk_bytes=64 * 1024, max_phase_seconds=2.0)
+        self.assertGreater(dl_p, 0.0)
+        self.assertEqual(ul_p, 0.0)
+        self.assertEqual(nc.last_test_status, "partial")
+
+        # Default measure_file_speed calls fast.com first and falls back when fast.com errors
+        with patch.object(nc, "measure_fast_com_speed", side_effect=RuntimeError("fast.com blocked")) as mock_fast, \
+             patch("speedview.controllers.network_controller.requests.get") as mock_get:
+            mock_get.side_effect = RuntimeError("offline")
+            with self.assertRaises(RuntimeError):
+                nc.measure_file_speed()
+            mock_fast.assert_called_once()
+        nc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

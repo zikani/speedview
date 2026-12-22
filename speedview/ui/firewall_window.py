@@ -401,7 +401,7 @@ def _quick_profile_button_style(active: bool) -> str:
 
 
 class _QuickThrottleDialog(QDialog):
-    """Compact dark dialog for setting or removing an application's bandwidth cap from FirewallWindow."""
+    """Simple dialog for setting or removing an app's speed limit."""
 
     def __init__(
         self,
@@ -415,17 +415,17 @@ class _QuickThrottleDialog(QDialog):
         self.capability = capability
         self.existing_policy = existing_policy
         self.requested_action = ""
-        self.setWindowTitle(f"Bandwidth Throttle — {app_entry.display_name}")
+        self.setWindowTitle(f"Speed Limit — {app_entry.display_name}")
         self.setWindowIcon(get_app_icon())
         self.setModal(True)
-        self.setFixedWidth(400)
+        self.setFixedWidth(380)
         self.setStyleSheet(
             "QDialog { background-color: #0B1220; color: #F2F6FF; border: 1px solid #223447; "
             "font-family: Inter, 'Segoe UI', Arial, sans-serif; } "
             "QLabel { color: #CBD5F5; background: transparent; } "
             "QLineEdit, QComboBox { background-color: #080E1A; color: #F2F6FF; border: 1px solid #243656; "
-            "border-radius: 6px; padding: 5px 8px; } "
-            "QCheckBox { color: #CBD5F5; background: transparent; } "
+            "border-radius: 7px; padding: 6px 9px; } "
+            "QCheckBox { color: #CBD5F5; background: transparent; font-size: 11px; } "
             "QPushButton { background-color: #16233B; color: #E2ECFF; border: 1px solid #283C61; "
             "border-radius: 7px; padding: 6px 12px; font-weight: 600; } "
             "QPushButton#applyBtn { background-color: #2563EB; color: #FFFFFF; border-color: #3B82F6; } "
@@ -433,35 +433,19 @@ class _QuickThrottleDialog(QDialog):
         )
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
 
         hdr = QLabel(f"<b>{app_entry.display_name}</b>", self)
-        hdr.setStyleSheet("font-size: 14px; color: #F2F6FF;")
+        hdr.setStyleSheet("font-size: 15px; color: #F2F6FF;")
+        if app_entry.executable_path:
+            hdr.setToolTip(app_entry.executable_path)
         layout.addWidget(hdr)
 
-        exe_lbl = QLabel(app_entry.executable_path or "", self)
-        exe_lbl.setWordWrap(True)
-        exe_lbl.setStyleSheet("font-size: 10.5px; color: #8FA3C9;")
-        layout.addWidget(exe_lbl)
-
-        dir_row = QHBoxLayout()
-        dir_row.addWidget(QLabel("Direction:", self))
-        self.dir_combo = QComboBox(self)
-        inbound_ok = bool(capability and capability.inbound_supported)
-        if inbound_ok:
-            self.dir_combo.addItem("Both (Download + Upload)", BANDWIDTH_DIRECTION_BOTH)
-            self.dir_combo.addItem("Download / Inbound Only", BANDWIDTH_DIRECTION_INBOUND)
-        self.dir_combo.addItem("Upload / Outbound Only", BANDWIDTH_DIRECTION_OUTBOUND)
-        if existing_policy is not None:
-            idx = self.dir_combo.findData(existing_policy.direction)
-            if idx >= 0:
-                self.dir_combo.setCurrentIndex(idx)
-        dir_row.addWidget(self.dir_combo, 1)
-        layout.addLayout(dir_row)
-
         rate_row = QHBoxLayout()
-        rate_row.addWidget(QLabel("Max Rate:", self))
+        rate_lbl = QLabel("Speed limit:", self)
+        rate_lbl.setFixedWidth(82)
+        rate_row.addWidget(rate_lbl)
         self.rate_input = QLineEdit(self)
         self.rate_input.setPlaceholderText("e.g. 5")
         if existing_policy is not None:
@@ -473,18 +457,38 @@ class _QuickThrottleDialog(QDialog):
         for u in VALID_BANDWIDTH_UNITS:
             self.unit_combo.addItem(u)
         self.unit_combo.setCurrentText(existing_policy.limit_unit if existing_policy else "Mbps")
+        self.unit_combo.setFixedWidth(74)
         rate_row.addWidget(self.unit_combo)
         layout.addLayout(rate_row)
 
+        dir_row = QHBoxLayout()
+        dir_lbl = QLabel("Apply to:", self)
+        dir_lbl.setFixedWidth(82)
+        dir_row.addWidget(dir_lbl)
+        self.dir_combo = QComboBox(self)
+        inbound_ok = bool(capability and capability.inbound_supported)
+        if inbound_ok:
+            self.dir_combo.addItem("Download & Upload", BANDWIDTH_DIRECTION_BOTH)
+            self.dir_combo.addItem("Download only", BANDWIDTH_DIRECTION_INBOUND)
+        self.dir_combo.addItem("Upload only", BANDWIDTH_DIRECTION_OUTBOUND)
+        if existing_policy is not None:
+            idx = self.dir_combo.findData(existing_policy.direction)
+            if idx >= 0:
+                self.dir_combo.setCurrentIndex(idx)
+        dir_row.addWidget(self.dir_combo, 1)
+        layout.addLayout(dir_row)
+
         dur_row = QHBoxLayout()
-        dur_row.addWidget(QLabel("Duration:", self))
+        dur_lbl = QLabel("Keep for:", self)
+        dur_lbl.setFixedWidth(82)
+        dur_row.addWidget(dur_lbl)
         self.duration_combo = QComboBox(self)
         for label, minutes in TIMER_PRESETS:
             self.duration_combo.addItem(label, minutes)
         dur_row.addWidget(self.duration_combo, 1)
         layout.addLayout(dur_row)
 
-        self.kill_cb = QCheckBox("Reset existing active TCP sockets to re-pace immediately", self)
+        self.kill_cb = QCheckBox("Apply right away to current connections", self)
         self.kill_cb.setChecked(True)
         layout.addWidget(self.kill_cb)
 
@@ -581,7 +585,7 @@ class FirewallAppRowWidget(QFrame):
         top_line.addWidget(self.name_label)
 
         if app_entry.pids:
-            pid_lbl = QLabel(f"Running ({len(app_entry.pids)})", self)
+            pid_lbl = QLabel("Active", self)
             pid_lbl.setStyleSheet(
                 "background-color: #102A42; color: #7DD3FC; border: 1px solid #1E4B73; "
                 "border-radius: 5px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
@@ -628,30 +632,28 @@ class FirewallAppRowWidget(QFrame):
         info_col.addLayout(top_line)
 
         if app_entry.is_resolvable and app_entry.executable_path:
-            path_text = app_entry.executable_path
-            path_color = "#8FA3C9"
+            path_text = os.path.basename(app_entry.executable_path)
+            path_color = "#7D90B5"
         else:
-            raw_hint = f" ({app_entry.raw_path})" if app_entry.raw_path else ""
-            path_text = f"Path unresolved{raw_hint} — rule creation disabled for safety"
+            path_text = "Path unresolved — controls disabled"
             path_color = "#FBBF24"
 
         self.path_label = QLabel(path_text, self)
         self.path_label.setWordWrap(True)
         self.path_label.setStyleSheet(f"color: {path_color}; font-size: 10.5px; background: transparent;")
-        tooltip_parts = [f"Executable: {app_entry.executable_path or app_entry.raw_path or 'Unresolved'}"]
+        tooltip_parts = [f"App file: {app_entry.executable_path or app_entry.raw_path or 'Not found'}"]
         if app_entry.publisher:
             tooltip_parts.append(f"Publisher: {app_entry.publisher}")
-        if app_entry.discovery_sources:
-            tooltip_parts.append(f"Sources: {', '.join(app_entry.discovery_sources)}")
         self.setToolTip("\n".join(tooltip_parts))
         info_col.addWidget(self.path_label)
 
         if app_entry.has_external_rules and app_entry.external_rule_summary:
             self.notice_label = QLabel(
-                f"Notice: {app_entry.external_rule_summary}. Higher-priority Windows/3rd-party rules may apply.",
+                "Managed by another Windows rule (Higher-priority rules may apply).",
                 self,
             )
             self.notice_label.setWordWrap(True)
+            self.notice_label.setToolTip(app_entry.external_rule_summary)
             self.notice_label.setStyleSheet("color: #FBBF24; font-size: 10px; background: transparent;")
             info_col.addWidget(self.notice_label)
         else:
@@ -683,27 +685,27 @@ class FirewallAppRowWidget(QFrame):
 
         self.allow_btn = QPushButton("Allow", self)
         self.allow_btn.setObjectName("fwAllowBtn")
-        self.allow_btn.setToolTip("Create or enable SpeedView inbound & outbound Allow rule for this executable.")
+        self.allow_btn.setToolTip("Let this app use the internet freely.")
         self.allow_btn.clicked.connect(lambda: self.on_action("allow", self.app_entry))
 
         self.block_btn = QPushButton("Disable", self)
         self.block_btn.setObjectName("fwBlockBtn")
-        self.block_btn.setToolTip("Block this application's network access (+ active socket kill / WFP in Aggressive Mode).")
+        self.block_btn.setToolTip("Block this app from using the internet.")
         self.block_btn.clicked.connect(lambda: self.on_action("block", self.app_entry))
 
         self.block_timer_btn = QPushButton("⏱", self)
         self.block_timer_btn.setObjectName("fwBlockBtn")
         self.block_timer_btn.setFixedWidth(26)
-        self.block_timer_btn.setToolTip("Temporarily block this app for 15m, 30m, 1h, or 4h.")
+        self.block_timer_btn.setToolTip("Block this app for a set time (15m, 30m, 1h, or 4h).")
         self.block_timer_btn.clicked.connect(self._open_block_timer_menu)
 
         self.reset_btn = QPushButton("Reset", self)
-        self.reset_btn.setToolTip("Remove SpeedView rules for this app and restore any overridden Windows rules.")
+        self.reset_btn.setToolTip("Remove custom rules and let Windows manage this app.")
         self.reset_btn.clicked.connect(lambda: self.on_action("reset", self.app_entry))
 
-        self.throttle_btn = QPushButton("Throttle", self)
+        self.throttle_btn = QPushButton("Limit", self)
         self.throttle_btn.setObjectName("fwThrottleBtn")
-        self.throttle_btn.setToolTip("Set or remove per-application bandwidth throttle (Download / Upload).")
+        self.throttle_btn.setToolTip("Set or remove a speed limit for this app.")
         self.throttle_btn.clicked.connect(
             lambda: self.on_throttle(self.app_entry) if self.on_throttle else None
         )
@@ -841,9 +843,9 @@ class FirewallWindow(QWidget):
 
         title_box = QVBoxLayout()
         title_box.setSpacing(1)
-        title = QLabel("WINDOWS FIREWALL & BANDWIDTH CONTROL", self)
+        title = QLabel("APP INTERNET CONTROL", self)
         title.setStyleSheet("color: #F2F6FF; font-size: 14.5px; font-weight: 700; letter-spacing: 0.6px; background: transparent;")
-        subtitle = QLabel("Toggle Windows Defender profiles, enforce aggressive app blocks & WFP, or cap bandwidth", self)
+        subtitle = QLabel("Turn Windows Firewall on or off, block apps, or set simple speed limits", self)
         subtitle.setStyleSheet("color: #7DD3FC; font-size: 11px; font-weight: 500; background: transparent;")
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
@@ -856,26 +858,31 @@ class FirewallWindow(QWidget):
         self.close_btn = QPushButton("×", self)
         self.close_btn.setObjectName("fwCloseBtn")
         self.close_btn.setFixedSize(24, 24)
-        self.close_btn.setToolTip("Close Firewall window (monitoring continues)")
+        self.close_btn.setToolTip("Close window")
         self.close_btn.clicked.connect(self.close)
         header.addWidget(self.close_btn)
 
         root.addLayout(header)
 
-        # Windows Defender Firewall Profiles Bar (Enable / Disable Windows Firewall Profiles)
+        # Windows Firewall on/off bar
         profiles_card = QFrame(self)
         profiles_card.setObjectName("fwProfilesCard")
         p_layout = QHBoxLayout(profiles_card)
         p_layout.setContentsMargins(10, 7, 10, 7)
         p_layout.setSpacing(6)
 
-        p_title = QLabel("Windows Firewall:", profiles_card)
+        p_title = QLabel("Firewall:", profiles_card)
         p_title.setStyleSheet("color: #CBD5F5; font-size: 11px; font-weight: 700; background: transparent;")
         p_layout.addWidget(p_title)
 
+        profile_tips = {
+            "Domain": "Turn Windows Firewall on or off for work/school networks.",
+            "Private": "Turn Windows Firewall on or off for home networks.",
+            "Public": "Turn Windows Firewall on or off for public Wi-Fi.",
+        }
         for prof_name in ("Domain", "Private", "Public"):
             btn = QPushButton(f"{prof_name}: --", profiles_card)
-            btn.setToolTip(f"Click to Enable or Disable the Windows Defender {prof_name} Firewall profile.")
+            btn.setToolTip(profile_tips[prof_name])
             btn.setStyleSheet(_profile_button_style(None, False))
             btn.clicked.connect(lambda _chk=False, p=prof_name: self.toggle_firewall_profile(p))
             self._profile_buttons[prof_name] = btn
@@ -883,31 +890,31 @@ class FirewallWindow(QWidget):
 
         p_layout.addStretch(1)
 
-        self.enable_all_btn = QPushButton("Enable All", profiles_card)
+        self.enable_all_btn = QPushButton("Turn On All", profiles_card)
         self.enable_all_btn.setObjectName("fwAllowBtn")
         self.enable_all_btn.clicked.connect(lambda: self.set_all_firewall_profiles(True))
         p_layout.addWidget(self.enable_all_btn)
 
-        self.disable_all_btn = QPushButton("Disable All", profiles_card)
+        self.disable_all_btn = QPushButton("Turn Off All", profiles_card)
         self.disable_all_btn.setObjectName("fwBlockBtn")
         self.disable_all_btn.clicked.connect(lambda: self.set_all_firewall_profiles(False))
         p_layout.addWidget(self.disable_all_btn)
 
-        self.start_service_btn = QPushButton("Start MpsSvc", profiles_card)
+        self.start_service_btn = QPushButton("Turn On Service", profiles_card)
         self.start_service_btn.setVisible(False)
         self.start_service_btn.clicked.connect(self.start_firewall_service)
         p_layout.addWidget(self.start_service_btn)
 
         root.addWidget(profiles_card)
 
-        # One-click Quick Profile bar
+        # Simple one-click Modes bar + disconnect checkbox
         qp_card = QFrame(self)
         qp_card.setObjectName("fwQuickProfileCard")
         qp_layout = QHBoxLayout(qp_card)
         qp_layout.setContentsMargins(10, 6, 10, 6)
         qp_layout.setSpacing(6)
 
-        qp_label = QLabel("Quick Profile:", qp_card)
+        qp_label = QLabel("Modes:", qp_card)
         qp_label.setStyleSheet("color: #CBD5F5; font-size: 11px; font-weight: 700; background: transparent;")
         qp_layout.addWidget(qp_label)
 
@@ -921,47 +928,38 @@ class FirewallWindow(QWidget):
             qp_layout.addWidget(qbtn)
 
         qp_layout.addStretch(1)
-        root.addWidget(qp_card)
 
-        # Enforcement mode + Precedence banner
-        banner = QFrame(self)
-        banner.setObjectName("fwNoticeBanner")
-        b_layout = QVBoxLayout(banner)
-        b_layout.setContentsMargins(10, 7, 10, 7)
-        b_layout.setSpacing(4)
-
-        self.aggressive_checkbox = QCheckBox(
-            "Aggressive Enforcement (kill open TCP sockets, add kernel WFP block, override conflicting rules)",
-            banner,
+        self.aggressive_checkbox = QCheckBox("Disconnect app right away", qp_card)
+        self.aggressive_checkbox.setToolTip(
+            "When blocking an app, also close its open connections immediately and override conflicting rules."
         )
         self.aggressive_checkbox.setChecked(True)
-        b_layout.addWidget(self.aggressive_checkbox)
+        qp_layout.addWidget(self.aggressive_checkbox)
+        root.addWidget(qp_card)
 
         self.banner_label = QLabel(
-            "Disable creates Inbound/Outbound Block rules (+ TCP socket kill & WFP when Aggressive is checked). "
-            "Overridden external Windows rules are tracked and restored automatically on Reset.",
+            "Tip: Click Allow or Disable to control an app's internet access, or Limit to cap its speed.",
             self,
         )
         self.banner_label.setWordWrap(True)
-        self.banner_label.setStyleSheet("color: #9FB3D9; font-size: 10px; background: transparent;")
-        b_layout.addWidget(self.banner_label)
-        root.addWidget(banner)
+        self.banner_label.setStyleSheet("color: #7D90B5; font-size: 10.5px; background: transparent;")
+        root.addWidget(self.banner_label)
 
-        # Filter + sort bar
+        # Search + sort bar
         controls_row = QHBoxLayout()
         controls_row.setSpacing(8)
         self.search_input = QLineEdit(self)
         self.search_input.setObjectName("fwSearchInput")
-        self.search_input.setPlaceholderText("Filter applications by name or path...")
+        self.search_input.setPlaceholderText("Search apps...")
         self.search_input.textChanged.connect(self._render_rows)
         controls_row.addWidget(self.search_input, 1)
 
         self.sort_combo = QComboBox(self)
         self.sort_combo.setObjectName("fwSortCombo")
-        self.sort_combo.addItem("Sort: Name", "name")
-        self.sort_combo.addItem("Sort: Download ↓", "down")
-        self.sort_combo.addItem("Sort: Upload ↑", "up")
-        self.sort_combo.addItem("Sort: Active Rules First", "rules")
+        self.sort_combo.addItem("Name", "name")
+        self.sort_combo.addItem("Fastest Download", "down")
+        self.sort_combo.addItem("Fastest Upload", "up")
+        self.sort_combo.addItem("Blocked / Limited First", "rules")
         self.sort_combo.currentIndexChanged.connect(self._render_rows)
         controls_row.addWidget(self.sort_combo)
         root.addLayout(controls_row)
@@ -1092,7 +1090,7 @@ class FirewallWindow(QWidget):
     def refresh_apps(self):
         if self._closing or self._busy:
             return
-        self._set_busy(True, "Discovering desktop applications, firewall state, and bandwidth limits...")
+        self._set_busy(True, "Loading your apps and firewall settings...")
         worker = _FirewallRefreshWorker(self.service, self.bandwidth_service)
         worker.completed.connect(self._on_refresh_completed)
         self._refresh_worker = worker
@@ -1110,7 +1108,7 @@ class FirewallWindow(QWidget):
             if self._refresh_worker.bw_capability is not None:
                 self._bw_capability = self._refresh_worker.bw_capability
         if error_msg:
-            self._set_busy(False, f"Firewall refresh failed: {error_msg}", error=True)
+            self._set_busy(False, f"Couldn't refresh apps: {error_msg}", error=True)
             return
 
         self.apps = list(apps or [])
@@ -1118,10 +1116,10 @@ class FirewallWindow(QWidget):
 
         if fw_available:
             summary = f"{note} " if note else ""
-            self._set_busy(False, f"{summary}Loaded {len(self.apps)} applications.")
+            self._set_busy(False, f"{summary}Showing {len(self.apps)} apps.")
         else:
-            msg = note or "Windows Defender Firewall service is unavailable on this platform."
-            self._set_busy(False, f"{msg} Discovered {len(self.apps)} active/known entries.", error=False)
+            msg = note or "Windows Firewall isn't available on this device."
+            self._set_busy(False, f"{msg} Showing {len(self.apps)} apps.", error=False)
 
     def _render_rows(self):
         while self.list_layout.count() > 0:
@@ -1257,7 +1255,7 @@ class FirewallWindow(QWidget):
     def start_firewall_service(self):
         if self._closing or self._busy or not hasattr(self.service, "start_firewall_service"):
             return
-        self._set_busy(True, "Starting Windows Defender Firewall service (BFE / MpsSvc)...")
+        self._set_busy(True, "Starting Windows Firewall service...")
         worker = _FirewallProfileWorker(self.service, "start_service")
         worker.completed.connect(self._on_profile_completed)
         self._profile_worker = worker
@@ -1414,18 +1412,18 @@ class FirewallWindow(QWidget):
         details = []
         killed = getattr(verified_app, "terminated_connections", 0)
         if killed:
-            details.append(f"killed {killed} active socket(s)")
-        if getattr(verified_app, "wfp_blocked", False):
-            details.append("WFP kernel block active")
-        overridden = getattr(verified_app, "external_rules_overridden", 0)
-        if overridden:
-            details.append(f"overrode {overridden} conflicting rule(s)")
+            details.append(f"disconnected {killed} open connection(s)")
         if timer_note:
             details.append(timer_note.lstrip(", "))
         suffix = f" ({', '.join(details)})" if details else ""
+        action_word = {
+            "allow": "Allowed",
+            "block": "Blocked",
+            "reset": "Reset",
+        }.get(action, verified_app.firewall_state.value)
         self._set_busy(
             False,
-            f"Verified OS rule state for {verified_app.display_name}: {verified_app.firewall_state.value}{suffix}.",
+            f"{action_word} {verified_app.display_name}{suffix}.",
             error=False,
         )
 

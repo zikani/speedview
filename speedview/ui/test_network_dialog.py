@@ -69,20 +69,33 @@ class TestNetworkDialog(QWidget):
     def mouseReleaseEvent(self, event):
         self.dragging = False
 
+    def reset_for_test(self, status="Running speed test..."):
+        """Clear previous run results before starting a fresh speed test."""
+        self.test_in_progress = True
+        self.download_speed = 0.0
+        self.upload_speed = 0.0
+        self.status = status
+        self.update_display(status, 0.0, 0.0)
+
     def set_status(self, status: str):
         """Update the status label in the SVG dialog."""
         self.status = status
+        self.test_in_progress = any(
+            k in str(status) for k in ("Running", "Testing", "Downloading", "Uploading", "Connecting", "Contacting", "Uploaded")
+        )
         self.update_display()
 
-    def show_results(self, download_speed, upload_speed):
+    def show_results(self, download_speed, upload_speed, detail=None):
         """Display the test results in the SVG dialog."""
-        self.status = "Test Complete!"
+        self.test_in_progress = False
+        self.status = f"Test Complete! {detail}" if detail else "Test Complete!"
         self.download_speed = download_speed
         self.upload_speed = upload_speed
         self.update_display(self.status, download_speed, upload_speed)
 
     def show_partial_results(self, download_speed, error_message="Upload failed"):
         """Display partial speed test results when download succeeded but upload failed."""
+        self.test_in_progress = False
         self.status = f"Partial: {error_message}"
         self.download_speed = download_speed
         self.upload_speed = 0.0
@@ -90,6 +103,7 @@ class TestNetworkDialog(QWidget):
 
     def show_failure(self, message="Test Failed"):
         """Display a failure message in the SVG dialog."""
+        self.test_in_progress = False
         self.status = message
         self.download_speed = 0.0
         self.upload_speed = 0.0

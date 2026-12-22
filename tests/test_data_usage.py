@@ -216,18 +216,13 @@ class TestDataUsageTracker(unittest.TestCase):
             cap = bw_svc.probe_capabilities()
             dlg._on_sync_completed(cap, [], _StubFw().discover_installed_apps(), "")
 
-            # Per-app bandwidth control card must stay hidden until an app is clicked
-            self.assertFalse(dlg.control_card.isVisible())
+            # DataUsageDialog stays compact with NO inline bandwidth limit panel
+            self.assertFalse(hasattr(dlg, "control_card"))
             self.assertEqual(dlg.height(), 418)
-
-            # Both tracked app ("browser") and 0-usage discovered app ("zero_usage_app") are selectable
-            combo_items = [dlg.app_combo.itemText(i) for i in range(dlg.app_combo.count())]
-            self.assertTrue(any("browser" in item for item in combo_items))
-            self.assertTrue(any("zero_usage_app" in item for item in combo_items))
-            self.assertIn("inbound", dlg.disclaimer_label.text().lower())
             self.assertIn("Estimated", DATA_USAGE_SVG_TEMPLATE)
+            self.assertIsNone(dlg._limit_dialog)
 
-            # Clicking the first app row inside the SVG usage table reveals the control card
+            # Clicking the first app row inside the SVG usage table opens the separate limit dialog
             row_pos = QPoint(int(200 * dlg.svg_widget.width() / 520.0), int(220 * dlg.svg_widget.height() / 480.0))
             row_event = QMouseEvent(
                 QEvent.MouseButtonPress,
@@ -238,46 +233,50 @@ class TestDataUsageTracker(unittest.TestCase):
                 Qt.NoModifier,
             )
             dlg.handle_svg_mouse_press(row_event)
-            self.assertTrue(dlg.control_card.isVisible())
-            self.assertEqual(dlg.height(), 690)
-            self.assertIn("browser", dlg.app_combo.currentText())
-
-            # Clicking Hide collapses the panel again
-            dlg.hide_bw_panel_btn.click()
-            self.assertFalse(dlg.control_card.isVisible())
             self.assertEqual(dlg.height(), 418)
+            limit_dlg = dlg._limit_dialog
+            self.assertIsNotNone(limit_dlg)
+            self.assertTrue(limit_dlg.isVisible())
+            self.assertEqual(limit_dlg.app_name, "browser")
+            self.assertIn("estimated", limit_dlg.note_label.text().lower())
+            self.assertIn("inbound", limit_dlg.note_label.text().lower())
+            limit_dlg.close()
 
-            # Invalid limits (0, negative, NaN, inf) must be rejected cleanly
-            self.assertTrue(dlg.select_app_by_name("zero_usage_app"))
-            self.assertTrue(dlg.control_card.isVisible())
+            # Opening the dialog for a 0-usage discovered app works cleanly
+            zero_dlg = dlg.open_limit_dialog("zero_usage_app")
+            self.assertEqual(zero_dlg.app_name, "zero_usage_app")
+            self.assertEqual(zero_dlg.executable_path, "C:\\Apps\\zero.exe")
+
+            # Invalid limits (0, negative, NaN, inf, text) must be rejected cleanly
             for bad_input in ("0", "-5", "NaN", "inf", "abc"):
-                dlg.limit_input.setText(bad_input)
-                dlg.apply_selected_limit()
+                zero_dlg.limit_input.setText(bad_input)
+                zero_dlg.apply_limit()
                 self.assertEqual(bw_svc.applied, [])
 
             # Confirmation No cancels without applying
-            dlg.limit_input.setText("2.5")
-            dlg.unit_combo.setCurrentText("Mbps")
-            with patch("speedview.ui.data_usage_dialog.QMessageBox.question", return_value=QMessageBox.No):
-                dlg.apply_selected_limit()
+            zero_dlg.limit_input.setText("2.5")
+            zero_dlg.unit_combo.setCurrentText("Mbps")
+            with patch("speedview.ui.app_bandwidth_limit_dialog.QMessageBox.question", return_value=QMessageBox.No):
+                zero_dlg.apply_limit()
             self.assertEqual(bw_svc.applied, [])
 
             # Confirmation Yes triggers async apply and verifies ACTIVE badge
-            with patch("speedview.ui.data_usage_dialog.QMessageBox.question", return_value=QMessageBox.Yes):
-                dlg.apply_selected_limit()
-            if dlg._action_worker:
-                dlg._action_worker.wait(2000)
+            with patch("speedview.ui.app_bandwidth_limit_dialog.QMessageBox.question", return_value=QMessageBox.Yes):
+                zero_dlg.apply_limit()
+            if zero_dlg._action_worker:
+                zero_dlg._action_worker.wait(2000)
             for _ in range(20):
                 self._app.processEvents()
 
             self.assertEqual(len(bw_svc.applied), 1)
-            self.assertEqual(dlg.policy_status_badge.text(), BandwidthPolicyState.ACTIVE.value)
+            self.assertEqual(zero_dlg.policy_status_badge.text(), BandwidthPolicyState.ACTIVE.value)
 
             # Usage tracking continues working independently of policy enforcement
             tracker.record_traffic(512, 512)
             total_now, _ = tracker.get_daily_usage()
             self.assertEqual(total_now, 3584)
 
+            zero_dlg.close()
             dlg.close()
             dlg.deleteLater()
             tracker.close()
@@ -333,8 +332,10 @@ class TestDataUsageTracker(unittest.TestCase):
             self.assertNotIn("DataUsageTracker", wd_src)
 
             dlg = DataUsageDialog(tracker=tracker, auto_sync=False)
-            self.assertIn("estimated", dlg.disclaimer_label.text().lower())
-            self.assertIn("est. usage", dlg.selected_usage_label.text().lower())
+            limit_dlg = dlg.open_limit_dialog("heavy_downloader")
+            self.assertIn("estimated", limit_dlg.note_label.text().lower())
+            self.assertIn("est. usage", limit_dlg.usage_label.text().lower())
+            limit_dlg.close()
             dlg.close()
             dlg.deleteLater()
             tracker.close()
