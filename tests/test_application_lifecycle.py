@@ -245,6 +245,19 @@ class TestApplicationLifecycle(unittest.TestCase):
                 pip_conf_after = pf.read()
         self.assertEqual(pip_conf_after, pip_conf_before)
 
+    def test_configure_headless_qt_keeps_preview_server_open_during_bootstrap(self):
+        fake_handle = {"server": object(), "state": {"capture": None, "click": None}}
+        with patch.dict(os.environ, {"PORT": "3000"}, clear=True), \
+             patch("main.platform.system", return_value="Linux"), \
+             patch("main._ensure_dev_preview_dependencies", return_value={"ok": True, "degraded": False, "error": None}) as boot_mock, \
+             patch("main._can_start_virtual_display", return_value=False), \
+             patch("main._stop_offscreen_preview_server") as stop_mock:
+            returned = app_main._configure_headless_qt(preview_handle=fake_handle)
+            self.assertIs(returned, fake_handle)
+            self.assertEqual(os.environ.get("QT_QPA_PLATFORM"), "offscreen")
+            boot_mock.assert_called_once_with(3000)
+            stop_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

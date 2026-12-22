@@ -27,6 +27,7 @@ def _activate_project_venv(project_root: Optional[str] = None) -> bool:
     if getattr(sys, "frozen", False):
         return False
     import glob
+    import importlib
     import site
 
     root = project_root or os.path.dirname(os.path.abspath(__file__))
@@ -47,6 +48,8 @@ def _activate_project_venv(project_root: Optional[str] = None) -> bool:
         if os.path.isdir(sp_dir) and sp_dir not in sys.path:
             site.addsitedir(sp_dir)
             added = True
+    if added:
+        importlib.invalidate_caches()
     return added
 
 
@@ -478,7 +481,38 @@ def _start_virtual_display_server(port: int) -> bool:
         return False
 
 
-def _configure_headless_qt():
+def _can_start_virtual_display() -> bool:
+    return all(shutil.which(cmd) for cmd in ('Xvfb', 'x11vnc', 'websockify')) and os.path.isdir('/usr/share/novnc')
+
+
+def _needs_linux_headless_preview() -> bool:
+    return (
+        platform.system() == 'Linux'
+        and not os.environ.get('DISPLAY')
+        and not os.environ.get('WAYLAND_DISPLAY')
+        and not os.environ.get('QT_QPA_PLATFORM')
+        and _is_dev_preview_enabled()
+    )
+
+
+def _stop_offscreen_preview_server(preview_handle):
+    if not preview_handle:
+        return
+    srv = preview_handle.get("server")
+    if srv is None:
+        return
+    try:
+        srv.shutdown()
+        srv.server_close()
+    except Exception:
+        pass
+    try:
+        _OFFSCREEN_PREVIEW_SERVERS.remove(srv)
+    except ValueError:
+        pass
+
+
+def _configure_headless_qt(preview_handle=None):
     if (
         platform.system() == 'Linux'
         and not os.environ.get('DISPLAY')
@@ -491,11 +525,17 @@ def _configure_headless_qt():
             os.environ['XDG_RUNTIME_DIR'] = runtime_dir
         if _is_dev_preview_enabled():
             port = int(os.environ['PORT'].strip())
+            if preview_handle is None:
+                preview_handle = _start_offscreen_preview_server(port)
             boot = _ensure_dev_preview_dependencies(port)
-            if boot.get("ok") and _start_virtual_display_server(port):
-                return
+            if boot.get("ok") and _can_start_virtual_display():
+                _stop_offscreen_preview_server(preview_handle)
+                if _start_virtual_display_server(port):
+                    return None
+                preview_handle = _start_offscreen_preview_server(port)
         os.environ['QT_QPA_PLATFORM'] = 'offscreen'
         logging.info('No display detected on Linux; using QT_QPA_PLATFORM=offscreen')
+    return preview_handle
 
 
 def _start_offscreen_preview_server(port: int):
@@ -788,10 +828,13 @@ if __name__ == '__main__':
             logging.info('Another instance of SpeedView is already running; exiting.')
             sys.exit(0)
 
-        _configure_headless_qt()
-
         preview_handle = None
-        if _is_dev_preview_enabled() and not _DISPLAY_PROCS:
+        if _needs_linux_headless_preview():
+            preview_handle = _start_offscreen_preview_server(int(os.environ['PORT'].strip()))
+
+        preview_handle = _configure_headless_qt(preview_handle=preview_handle)
+
+        if preview_handle is None and _is_dev_preview_enabled() and not _DISPLAY_PROCS:
             preview_handle = _start_offscreen_preview_server(int(os.environ['PORT'].strip()))
 
         from PyQt5.QtWidgets import QApplication
