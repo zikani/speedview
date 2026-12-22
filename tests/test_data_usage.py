@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import psutil
-from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
@@ -212,8 +212,13 @@ class TestDataUsageTracker(unittest.TestCase):
 
             bw_svc = _StubBw(os.path.join(tmpdir, "bw.json"))
             dlg = DataUsageDialog(tracker=tracker, bandwidth_service=bw_svc, firewall_service=_StubFw(), auto_sync=False)
+            dlg.show()
             cap = bw_svc.probe_capabilities()
             dlg._on_sync_completed(cap, [], _StubFw().discover_installed_apps(), "")
+
+            # Per-app bandwidth control card must stay hidden until an app is clicked
+            self.assertFalse(dlg.control_card.isVisible())
+            self.assertEqual(dlg.height(), 418)
 
             # Both tracked app ("browser") and 0-usage discovered app ("zero_usage_app") are selectable
             combo_items = [dlg.app_combo.itemText(i) for i in range(dlg.app_combo.count())]
@@ -222,8 +227,29 @@ class TestDataUsageTracker(unittest.TestCase):
             self.assertIn("inbound", dlg.disclaimer_label.text().lower())
             self.assertIn("Estimated", DATA_USAGE_SVG_TEMPLATE)
 
+            # Clicking the first app row inside the SVG usage table reveals the control card
+            row_pos = QPoint(int(200 * dlg.svg_widget.width() / 520.0), int(220 * dlg.svg_widget.height() / 480.0))
+            row_event = QMouseEvent(
+                QEvent.MouseButtonPress,
+                row_pos,
+                row_pos,
+                Qt.LeftButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            dlg.handle_svg_mouse_press(row_event)
+            self.assertTrue(dlg.control_card.isVisible())
+            self.assertEqual(dlg.height(), 690)
+            self.assertIn("browser", dlg.app_combo.currentText())
+
+            # Clicking Hide collapses the panel again
+            dlg.hide_bw_panel_btn.click()
+            self.assertFalse(dlg.control_card.isVisible())
+            self.assertEqual(dlg.height(), 418)
+
             # Invalid limits (0, negative, NaN, inf) must be rejected cleanly
             self.assertTrue(dlg.select_app_by_name("zero_usage_app"))
+            self.assertTrue(dlg.control_card.isVisible())
             for bad_input in ("0", "-5", "NaN", "inf", "abc"):
                 dlg.limit_input.setText(bad_input)
                 dlg.apply_selected_limit()

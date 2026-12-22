@@ -250,6 +250,8 @@ class DataUsageDialog(QWidget):
         self._discovered_apps: List[ApplicationIdentity] = []
         self._latest_usage_rows: List[dict] = []
         self._selectable_entries: List[dict] = []
+        self._bandwidth_panel_visible = False
+        self._selected_app_name: Optional[str] = None
         self._sync_worker: Optional[_BandwidthSyncWorker] = None
         self._action_worker: Optional[_BandwidthActionWorker] = None
 
@@ -270,8 +272,8 @@ class DataUsageDialog(QWidget):
         self.setWindowIcon(get_app_icon())
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, False)
-        self.setFixedSize(540, 690)
-        apply_rounded_mask(self, 0, 0, 540, 690, radius=22)
+        self.setFixedSize(540, 418)
+        apply_rounded_mask(self, 0, 0, 540, 418, radius=22)
         self.setStyleSheet(DATA_USAGE_CONTROL_QSS)
 
         self.layout = QVBoxLayout(self)
@@ -310,6 +312,11 @@ class DataUsageDialog(QWidget):
         self.refresh_apps_btn = QPushButton("Refresh Apps", self.control_card)
         self.refresh_apps_btn.clicked.connect(self.sync_bandwidth_state)
         hdr_row.addWidget(self.refresh_apps_btn)
+
+        self.hide_bw_panel_btn = QPushButton("Hide", self.control_card)
+        self.hide_bw_panel_btn.setObjectName("bwHideBtn")
+        self.hide_bw_panel_btn.clicked.connect(self.hide_bandwidth_panel)
+        hdr_row.addWidget(self.hide_bw_panel_btn)
         c_layout.addLayout(hdr_row)
 
         self.disclaimer_label = QLabel(
@@ -406,6 +413,7 @@ class DataUsageDialog(QWidget):
         c_layout.addWidget(self.operation_result_label)
 
         self.layout.addWidget(self.control_card)
+        self.control_card.setVisible(False)
 
     def setup_shortcuts(self):
         QShortcut(QKeySequence("Esc"), self, self.close)
@@ -660,11 +668,29 @@ class DataUsageDialog(QWidget):
 
         self._update_action_button_states()
 
+    def _set_bandwidth_panel_visible(self, visible: bool):
+        show = bool(visible)
+        self._bandwidth_panel_visible = show
+        self.control_card.setVisible(show)
+        target_height = 690 if show else 418
+        self.setFixedSize(540, target_height)
+        apply_rounded_mask(self, 0, 0, 540, target_height, radius=22)
+
+    def show_bandwidth_panel(self):
+        self._set_bandwidth_panel_visible(True)
+
+    def hide_bandwidth_panel(self):
+        self._selected_app_name = None
+        self._set_bandwidth_panel_visible(False)
+        self.refresh_display()
+
     def select_app_by_name(self, app_name: str):
         target = (app_name or "").strip().lower()
         for i, entry in enumerate(self._selectable_entries):
             if entry["display_name"].strip().lower() == target:
+                self._selected_app_name = entry["display_name"]
                 self.app_combo.setCurrentIndex(i)
+                self.show_bandwidth_panel()
                 return True
         return False
 
@@ -807,6 +833,7 @@ class DataUsageDialog(QWidget):
             monthly_total_str=format_bytes(monthly_total),
             rows=rows,
             mode=self.mode,
+            selected_app=self._selected_app_name if self._bandwidth_panel_visible else None,
         )
         try:
             self.svg_widget.load(QByteArray(svg_content.encode("utf-8")))
@@ -866,11 +893,15 @@ class DataUsageDialog(QWidget):
             event.accept()
             return
 
-        # Clicking an app row inside the SVG usage table selects it for bandwidth control
+        # Clicking an app row inside the SVG usage table reveals bandwidth controls for that app
         if 34 <= svg_x <= 486 and 208 <= svg_y <= 411 and self._latest_usage_rows:
             row_idx = int((svg_y - 208) // 29)
             if 0 <= row_idx < len(self._latest_usage_rows[:7]):
-                self.select_app_by_name(self._latest_usage_rows[row_idx].get("app", ""))
+                clicked_app = self._latest_usage_rows[row_idx].get("app", "")
+                self._selected_app_name = clicked_app
+                self.select_app_by_name(clicked_app)
+                self.show_bandwidth_panel()
+                self.refresh_display()
                 event.accept()
                 return
 

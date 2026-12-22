@@ -339,7 +339,7 @@ def update_floating_svg(svg_template, speed, signal_strength, connection_type=No
     return updated_svg
 
 
-def update_data_usage_svg(svg_template, daily_total_str, monthly_total_str, rows, mode="daily"):
+def update_data_usage_svg(svg_template, daily_total_str, monthly_total_str, rows, mode="daily", selected_app=None):
     """Update DATA_USAGE_SVG_TEMPLATE with real daily/monthly totals and App | Data | Date rows."""
     from speedview.models.data_usage import format_bytes
 
@@ -380,6 +380,7 @@ def update_data_usage_svg(svg_template, daily_total_str, monthly_total_str, rows
     )
     updated = re.sub(r'<g id="usageTabs">.*?</g>', tabs_block, updated, flags=re.DOTALL)
 
+    selected_norm = str(selected_app or "").strip().lower()
     row_elements = []
     if not rows:
         row_elements.append(
@@ -391,16 +392,19 @@ def update_data_usage_svg(svg_template, daily_total_str, monthly_total_str, rows
         for idx, row in enumerate(rows[:7]):
             y_top = 208 + idx * 29
             y_text = y_top + 17
-            app_name = str(row.get("app", "Unknown"))
+            raw_app_name = str(row.get("app", "Unknown"))
+            is_selected = bool(selected_norm and raw_app_name.strip().lower() == selected_norm)
+            app_name = raw_app_name
             if len(app_name) > 22:
                 app_name = app_name[:21] + "…"
             data_str = format_bytes(row.get("bytes", 0))
             date_str = str(row.get("date", ""))
             bar_w = max(4.0, (row.get("bytes", 0) / max_bytes) * 165.0)
-            bg_fill = "#111B2E" if idx % 2 == 0 else "#0B121A"
+            bg_fill = "#162A44" if is_selected else ("#111B2E" if idx % 2 == 0 else "#0B121A")
+            stroke_attr = ' stroke="#22D3EE" stroke-width="1" stroke-opacity="0.85"' if is_selected else ""
 
             row_elements.append(
-                f'    <rect x="34" y="{y_top}" width="452" height="25" rx="6" fill="{bg_fill}"/>\n'
+                f'    <rect x="34" y="{y_top}" width="452" height="25" rx="6" fill="{bg_fill}"{stroke_attr}/>\n'
                 f'    <rect x="46" y="{y_top + 21}" width="{bar_w:.1f}" height="2" rx="1" fill="url(#usageArcGradient)" opacity="0.8"/>\n'
                 f'    <text x="46" y="{y_text}" font-size="12" font-weight="500" fill="#F2F6FF">{escape(app_name)}</text>\n'
                 f'    <text x="332" y="{y_text}" text-anchor="end" font-size="12" font-weight="700" fill="#22D3EE">{escape(data_str)}</text>\n'
