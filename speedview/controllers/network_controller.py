@@ -13,6 +13,11 @@ import requests
 import psutil
 from PyQt5.QtCore import QObject, pyqtSignal
 
+try:
+    from PyQt5 import sip as _qt_sip
+except ImportError:
+    _qt_sip = None
+
 
 class SpeedTestCancelledError(RuntimeError):
     """Raised when an active network speed test is cancelled or stopped."""
@@ -123,10 +128,32 @@ class NetworkController(QObject):
         self._fast_token = None
 
         self._state_lock = threading.Lock()
+        self._probe_lock = threading.Lock()
+        self._active_probe_socket = None
         self._stop_event = threading.Event()
         self._test_cancel_event = threading.Event()
         self._conn_thread = None
         self._test_thread = None
+
+    def _is_qt_alive(self):
+        if _qt_sip is not None:
+            try:
+                return not _qt_sip.isdeleted(self)
+            except TypeError:
+                return True
+        return True
+
+    def _safe_emit(self, signal_name, *args):
+        if self._stop_event.is_set() or not self._is_qt_alive():
+            return
+        sig = getattr(self, signal_name, None)
+        emit_fn = getattr(sig, "emit", None)
+        if not callable(emit_fn):
+            return
+        try:
+            emit_fn(*args)
+        except (TypeError, RuntimeError):
+            pass
 
     def set_interface(self, interface_name):
         """Set preferred network interface for status/detail inspection."""
@@ -169,16 +196,35 @@ class NetworkController(QObject):
         for host in ("8.8.8.8", "1.1.1.1"):
             if self._stop_event.is_set():
                 return "Disconnected", None
+            sock = None
             try:
                 t0 = time.perf_counter()
-                with socket.create_connection((host, 53), timeout=3):
-                    t1 = time.perf_counter()
+                sock = socket.create_connection((host, 53), timeout=1.5)
+                with self._probe_lock:
+                    self._active_probe_socket = sock
+                if self._stop_event.is_set():
+                    return "Disconnected", None
+                t1 = time.perf_counter()
                 return "Connected", max(1, int(round((t1 - t0) * 1000.0)))
             except (TimeoutError, OSError):
+                if self._stop_event.is_set():
+                    return "Disconnected", None
                 continue
             except Exception as e:
                 logging.warning("Unexpected error during TCP connect check to %s: %s", host, e)
                 continue
+            finally:
+                with self._probe_lock:
+                    if self._active_probe_socket is sock:
+                        self._active_probe_socket = None
+                if sock is not None:
+                    try:
+                        if hasattr(sock, "__exit__"):
+                            sock.__exit__(None, None, None)
+                        else:
+                            sock.close()
+                    except Exception:
+                        pass
         return "Disconnected", None
 
     def _check_connection_thread(self):
@@ -189,6 +235,8 @@ class NetworkController(QObject):
                 return
 
             details = self.get_interface_details(self.selected_interface, connected=(status == "Connected"))
+            if self._stop_event.is_set():
+                return
             strength = details.get("signal_strength", 0)
 
             with self._state_lock:
@@ -208,16 +256,15 @@ class NetworkController(QObject):
             if self._stop_event.is_set():
                 return
 
-            if latency_changed and hasattr(self, "latency_updated") and hasattr(self.latency_updated, "emit"):
-                self.latency_updated.emit(latency_ms)
+            if latency_changed:
+                self._safe_emit("latency_updated", latency_ms)
 
             if changed:
-                if hasattr(self.connection_updated, "emit"):
-                    self.connection_updated.emit(status, strength)
-                if hasattr(self.signal_strength_updated, "emit"):
-                    self.signal_strength_updated.emit(strength)
+                self._safe_emit("connection_updated", status, strength)
+                self._safe_emit("signal_strength_updated", strength)
         except Exception as exc:
-            logging.exception("Connection check worker error: %s", exc)
+            if not self._stop_event.is_set():
+                logging.exception("Connection check worker error: %s", exc)
         finally:
             with self._state_lock:
                 self.updating = False
@@ -1098,9 +1145,18 @@ class NetworkController(QObject):
         """Stop connection monitoring and cancel active speed tests, joining workers up to timeout."""
         self._stop_event.set()
         self._test_cancel_event.set()
+        with self._probe_lock:
+            sock = self._active_probe_socket
+            self._active_probe_socket = None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
         deadline = time.monotonic() + max(0.1, float(timeout))
+        current = threading.current_thread()
         for thread in (self._conn_thread, self._test_thread):
-            if thread is not None and thread.is_alive():
+            if thread is not None and thread is not current and thread.is_alive():
                 remaining = max(0.05, deadline - time.monotonic())
                 thread.join(timeout=remaining)
 
@@ -1116,8 +1172,8 @@ class NetworkController(QObject):
         thread.start()
 
     def _emit_test_progress(self, status, download_mbps, upload_mbps):
-        if not self._stop_event.is_set() and hasattr(self.speed_test_progress, "emit"):
-            self.speed_test_progress.emit(status, float(download_mbps), float(upload_mbps))
+        if not self._stop_event.is_set():
+            self._safe_emit("speed_test_progress", status, float(download_mbps), float(upload_mbps))
 
     def _speed_test_thread(self):
         """Thread to run real-time HTTP test-file network speed test with explicit partial handling."""
@@ -1129,13 +1185,12 @@ class NetworkController(QObject):
                 return
             if self.last_test_status == "partial":
                 msg = f"Upload failed: {self.last_upload_error or 'endpoint unreachable'}"
-                if hasattr(self.speed_test_partial, "emit"):
-                    self.speed_test_partial.emit(download_speed, 0.0, msg)
-                elif hasattr(self.speed_test_failed, "emit"):
-                    self.speed_test_failed.emit(msg)
+                if hasattr(self, "speed_test_partial") and callable(getattr(self.speed_test_partial, "emit", None)):
+                    self._safe_emit("speed_test_partial", download_speed, 0.0, msg)
+                else:
+                    self._safe_emit("speed_test_failed", msg)
                 return
-            if hasattr(self.speed_test_complete, "emit"):
-                self.speed_test_complete.emit(download_speed, upload_speed)
+            self._safe_emit("speed_test_complete", download_speed, upload_speed)
             return
         except SpeedTestCancelledError:
             self.last_test_status = "cancelled"
@@ -1160,14 +1215,13 @@ class NetworkController(QObject):
                     self.last_test_status = "partial"
                     self.last_upload_error = str(ul_exc)
                     msg = f"Upload failed: {ul_exc}"
-                    if hasattr(self.speed_test_partial, "emit"):
-                        self.speed_test_partial.emit(download_speed, 0.0, msg)
-                    elif hasattr(self.speed_test_failed, "emit"):
-                        self.speed_test_failed.emit(msg)
+                    if hasattr(self, "speed_test_partial") and callable(getattr(self.speed_test_partial, "emit", None)):
+                        self._safe_emit("speed_test_partial", download_speed, 0.0, msg)
+                    else:
+                        self._safe_emit("speed_test_failed", msg)
                     return
                 self.last_test_status = "complete"
-                if hasattr(self.speed_test_complete, "emit"):
-                    self.speed_test_complete.emit(download_speed, upload_speed)
+                self._safe_emit("speed_test_complete", download_speed, upload_speed)
                 return
             except Exception as st_exc:
                 if self._stop_event.is_set() or self._test_cancel_event.is_set():
@@ -1185,17 +1239,16 @@ class NetworkController(QObject):
                         self.last_test_status = "partial"
                         self.last_upload_error = "Upload not measured by fast-cli"
                         msg = "Upload Failed / Not Measured (fast-cli)"
-                        if hasattr(self.speed_test_partial, "emit"):
-                            self.speed_test_partial.emit(download_speed, 0.0, msg)
-                        elif hasattr(self.speed_test_failed, "emit"):
-                            self.speed_test_failed.emit(msg)
+                        if hasattr(self, "speed_test_partial") and callable(getattr(self.speed_test_partial, "emit", None)):
+                            self._safe_emit("speed_test_partial", download_speed, 0.0, msg)
+                        else:
+                            self._safe_emit("speed_test_failed", msg)
                         return
                     err_msg = f"Speed test failed: {file_exc}; {st_exc}; fast-cli: {result.stderr}"
                 except Exception as fallback_e:
                     err_msg = f"Speed test failed: {file_exc}; {st_exc}; {fallback_e}"
                 self.last_test_status = "failed"
-                if hasattr(self.speed_test_failed, "emit"):
-                    self.speed_test_failed.emit(err_msg)
+                self._safe_emit("speed_test_failed", err_msg)
         finally:
             with self._state_lock:
                 self.testing = False

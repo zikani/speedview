@@ -59,6 +59,7 @@ jobs:
       - name: Run unit tests under Xvfb with coverage
         env:
           SPEEDVIEW_DISABLE_DEV_VNC: "1"
+          PYTHONFAULTHANDLER: "1"
         run: |
           xvfb-run -a coverage run -m unittest discover -s tests -v
           coverage report -m \

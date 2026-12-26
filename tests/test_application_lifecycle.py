@@ -28,16 +28,19 @@ class TestApplicationLifecycle(unittest.TestCase):
             settings.close_to_tray = False
             tracker = DataUsageTracker(db_path=db)
 
-            mw = MainWindow(settings=settings, data_usage_tracker=tracker)
-            mw.show()
-            fake_tray = MagicMock()
-            mw.tray = fake_tray
+            with patch("speedview.controllers.network_controller.socket.create_connection", side_effect=OSError("offline")):
+                mw = MainWindow(settings=settings, data_usage_tracker=tracker)
+                mw.show()
+                if mw.tray is not None and hasattr(mw.tray, "cleanup"):
+                    mw.tray.cleanup()
+                fake_tray = MagicMock()
+                mw.tray = fake_tray
 
-            with patch.object(mw.speed_controller, "stop", wraps=mw.speed_controller.stop) as sp_stop, \
-                 patch.object(mw.network_controller, "stop", wraps=mw.network_controller.stop) as nc_stop, \
-                 patch.object(tracker, "close", wraps=tracker.close) as db_close:
-                mw.close()
-                self._app.processEvents()
+                with patch.object(mw.speed_controller, "stop", wraps=mw.speed_controller.stop) as sp_stop, \
+                     patch.object(mw.network_controller, "stop", wraps=mw.network_controller.stop) as nc_stop, \
+                     patch.object(tracker, "close", wraps=tracker.close) as db_close:
+                    mw.close()
+                    self._app.processEvents()
 
             sp_stop.assert_called_once()
             nc_stop.assert_called_once()
@@ -48,6 +51,8 @@ class TestApplicationLifecycle(unittest.TestCase):
             self.assertFalse(mw._startup_bw_timer.isActive())
             self.assertIsNone(mw.floating_window)
             self.assertTrue(mw._force_quit)
+            if mw.network_controller._conn_thread is not None:
+                self.assertFalse(mw.network_controller._conn_thread.is_alive())
             mw.deleteLater()
             self._app.processEvents()
 
@@ -56,26 +61,30 @@ class TestApplicationLifecycle(unittest.TestCase):
             settings = Settings(config_file=os.path.join(tmpdir, "c.json"), auto_load=False)
             settings.close_to_tray = True
             tracker = DataUsageTracker(db_path=os.path.join(tmpdir, "u.db"))
-            mw = MainWindow(settings=settings, data_usage_tracker=tracker)
-            if mw.tray is not None and hasattr(mw.tray, "hide"):
-                mw.tray.hide()
-            mw.tray = None
-            mw.show()
+            with patch("speedview.controllers.network_controller.socket.create_connection", side_effect=OSError("offline")):
+                mw = MainWindow(settings=settings, data_usage_tracker=tracker)
+                if mw.tray is not None:
+                    if hasattr(mw.tray, "cleanup"):
+                        mw.tray.cleanup()
+                    elif hasattr(mw.tray, "hide"):
+                        mw.tray.hide()
+                mw.tray = None
+                mw.show()
 
-            with patch("speedview.ui.main_window.QSystemTrayIcon.isSystemTrayAvailable", return_value=False):
-                # Minimize to tray when tray unavailable falls back to visible Float mode instead of hiding all UI
-                mw.minimize_to_tray()
-                self.assertIsNotNone(mw.floating_window)
-                self.assertTrue(mw.floating_window.isVisible())
+                with patch("speedview.ui.main_window.QSystemTrayIcon.isSystemTrayAvailable", return_value=False):
+                    # Minimize to tray when tray unavailable falls back to visible Float mode instead of hiding all UI
+                    mw.minimize_to_tray()
+                    self.assertIsNotNone(mw.floating_window)
+                    self.assertTrue(mw.floating_window.isVisible())
 
-                # Closing Float when tray is unavailable restores MainWindow instead of vanishing forever
-                mw.floating_window.close()
+                    # Closing Float when tray is unavailable restores MainWindow instead of vanishing forever
+                    mw.floating_window.close()
+                    self._app.processEvents()
+                    self.assertTrue(mw.isVisible())
+
+                mw.force_quit()
+                mw.deleteLater()
                 self._app.processEvents()
-                self.assertTrue(mw.isVisible())
-
-            mw.force_quit()
-            mw.deleteLater()
-            self._app.processEvents()
 
     def test_update_dialog_close_stops_running_worker_cleanly(self):
         settings = Settings(auto_load=False)

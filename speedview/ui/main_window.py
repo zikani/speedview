@@ -901,7 +901,8 @@ class MainWindow(QWidget):
             if timer is not None:
                 try:
                     timer.stop()
-                except RuntimeError:
+                    timer.timeout.disconnect()
+                except (TypeError, RuntimeError):
                     pass
 
         self._disconnect_test_signals()
@@ -976,10 +977,15 @@ class MainWindow(QWidget):
             except Exception:
                 pass
 
+        try:
+            self.hide()
+        except RuntimeError:
+            pass
+
         event.accept()
 
         app = QApplication.instance()
-        if app is not None:
+        if app is not None and not app.closingDown():
             app.quit()
 
     def start_background_update_check(self, force=False):
@@ -1005,7 +1011,7 @@ class MainWindow(QWidget):
                 if not updater.download_url or updater.download_url == updater.release_page_url:
                     return
                 staged_path = updater.download_update()
-                if staged_path and not self._force_quit:
+                if staged_path and not self._force_quit and self._is_alive(self):
                     self._pending_updater = updater
                     try:
                         self.background_update_ready.emit(str(updater.latest_version or ""), staged_path)
