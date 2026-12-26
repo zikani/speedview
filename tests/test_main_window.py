@@ -5,36 +5,36 @@ import speedview.ui.main_window
 from speedview.ui.main_window import MainWindow
 from speedview.models.settings import Settings
 from speedview.controllers.network_controller import NetworkController
+from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 import sys
 
-class DummySignal:
-    def connect(self, slot):
-        # Accept connections but do nothing
-        self._slot = slot
+class _StubSpeedController(QObject):
+    speed_updated = pyqtSignal(float, float)
+    test_completed = pyqtSignal(float, float)
 
-class DummySpeedController:
     def __init__(self):
+        super().__init__()
         self.last_download_speed = 10.0
         self.last_upload_speed = 5.0
-        self.speed_updated = DummySignal()
-        self.test_completed = DummySignal()
+
     def get_current_speeds(self):
         return (self.last_download_speed, self.last_upload_speed)
 
-class DummyNetworkController(NetworkController):
+class _StubNetworkController(NetworkController):
     def __init__(self):
         super().__init__()
         self.connection_status = "Connected"
         self._signal_strength = 3
-        self.connection_updated = DummySignal()
-        self.signal_strength_updated = DummySignal()
+
     @property
     def signal_strength(self):
         return self._signal_strength
+
     @signal_strength.setter
     def signal_strength(self, value):
         self._signal_strength = value
+
     def get_connection_info(self):
         return ("WiFi", "5GHz")
 
@@ -62,8 +62,8 @@ class TestMainWindowButtons(unittest.TestCase):
 
     def setUp(self):
         self.settings = Settings(auto_load=False)
-        self.speed_controller = DummySpeedController()
-        self.network_controller = DummyNetworkController()
+        self.speed_controller = _StubSpeedController()
+        self.network_controller = _StubNetworkController()
         self.window = MainWindow(self.settings, self.speed_controller, self.network_controller)
         self.window.show()
 

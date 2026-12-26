@@ -1,36 +1,41 @@
 import unittest
+from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 from speedview.ui.floating_window import FloatingWindow
 from speedview.models.settings import Settings
 import sys
 
-class DummySignal:
-    def connect(self, slot):
-        # Accept connections but do nothing
-        self._slot = slot
+class _StubSpeedController(QObject):
+    speed_updated = pyqtSignal(float, float)
 
-class DummySpeedController:
     def __init__(self):
+        super().__init__()
         self.last_download_speed = 42.0
         self.last_upload_speed = 24.0
-        self.speed_updated = DummySignal()
+
     def get_current_speeds(self):
         return (self.last_download_speed, self.last_upload_speed)
 
-class DummyNetworkController:
+class _StubNetworkController(QObject):
+    connection_updated = pyqtSignal()
+
     def __init__(self):
+        super().__init__()
         self._signal_strength = 3
         self._connection_type = "WiFi"
         self._band = "5GHz"
-        self.connection_updated = DummySignal()
+
     @property
     def signal_strength(self):
         return self._signal_strength
+
     @signal_strength.setter
     def signal_strength(self, value):
         self._signal_strength = value
+
     def get_connection_info(self):
         return (self._connection_type, self._band)
+
     def set_network(self, signal_strength, connection_type, band):
         self._signal_strength = signal_strength
         self._connection_type = connection_type
@@ -43,8 +48,8 @@ class TestFloatingWindow(unittest.TestCase):
 
     def test_floating_window_display(self):
         settings = Settings()
-        speed_controller = DummySpeedController()
-        network_controller = DummyNetworkController()
+        speed_controller = _StubSpeedController()
+        network_controller = _StubNetworkController()
         window = FloatingWindow(speed_controller, settings, network_controller)
         window.show()
         # Simulate update
@@ -56,8 +61,8 @@ class TestFloatingWindow(unittest.TestCase):
 
     def test_floating_window_network_change(self):
         settings = Settings()
-        speed_controller = DummySpeedController()
-        network_controller = DummyNetworkController()
+        speed_controller = _StubSpeedController()
+        network_controller = _StubNetworkController()
         window = FloatingWindow(speed_controller, settings, network_controller)
         window.show()
         # Initial display

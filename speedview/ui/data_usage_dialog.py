@@ -140,8 +140,8 @@ class DataUsageDialog(QWidget):
         self.setWindowIcon(get_app_icon())
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, False)
-        self.setFixedSize(540, 418)
-        apply_rounded_mask(self, 0, 0, 540, 418, radius=22)
+        self.setFixedSize(540, 548)
+        apply_rounded_mask(self, 0, 0, 540, 548, radius=22)
         self.setStyleSheet(DATA_USAGE_QSS)
 
         self.layout = QVBoxLayout(self)
@@ -149,7 +149,7 @@ class DataUsageDialog(QWidget):
         self.layout.setSpacing(4)
 
         self.svg_widget = QSvgWidget(self)
-        self.svg_widget.setFixedSize(520, 352)
+        self.svg_widget.setFixedSize(520, 480)
         self.svg_widget.setStyleSheet("background: transparent;")
         self.layout.addWidget(self.svg_widget, 0, Qt.AlignHCenter)
         self.svg_widget.mousePressEvent = self.handle_svg_mouse_press
@@ -179,7 +179,7 @@ class DataUsageDialog(QWidget):
         self.accounting_badge.setFixedHeight(23)
         self.accounting_badge.setStyleSheet(
             "background-color: #3B2B10; color: #FBBF24; border: 1px solid #7C5A1B; "
-            "border-radius: 5px; padding: 1px 7px; font-size: 9.5px; font-weight: 700;"
+            "border-radius: 5px; padding: 1px 8px; font-size: 10px; font-weight: 700;"
         )
         toolbar.addWidget(self.accounting_badge)
         self.layout.addLayout(toolbar)
@@ -368,12 +368,12 @@ class DataUsageDialog(QWidget):
             if summary["exact"]:
                 self.accounting_badge.setStyleSheet(
                     "background-color: #0D3B32; color: #2EE6A6; border: 1px solid #1D6E5C; "
-                    "border-radius: 5px; padding: 1px 7px; font-size: 9.5px; font-weight: 700;"
+                    "border-radius: 5px; padding: 1px 8px; font-size: 10px; font-weight: 700;"
                 )
             else:
                 self.accounting_badge.setStyleSheet(
                     "background-color: #3B2B10; color: #FBBF24; border: 1px solid #7C5A1B; "
-                    "border-radius: 5px; padding: 1px 7px; font-size: 9.5px; font-weight: 700;"
+                    "border-radius: 5px; padding: 1px 8px; font-size: 10px; font-weight: 700;"
                 )
 
         live_rates = self._collect_live_rates_by_name()

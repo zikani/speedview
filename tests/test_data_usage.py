@@ -216,9 +216,11 @@ class TestDataUsageTracker(unittest.TestCase):
             cap = bw_svc.probe_capabilities()
             dlg._on_sync_completed(cap, [], _StubFw().discover_installed_apps(), "")
 
-            # DataUsageDialog stays compact with NO inline bandwidth limit panel
+            # DataUsageDialog stays compact with NO inline bandwidth limit panel and true 1:1 SVG aspect ratio
             self.assertFalse(hasattr(dlg, "control_card"))
-            self.assertEqual(dlg.height(), 418)
+            self.assertEqual(dlg.height(), 548)
+            self.assertEqual(dlg.svg_widget.width(), 520)
+            self.assertEqual(dlg.svg_widget.height(), 480)
             self.assertIn("Estimated", DATA_USAGE_SVG_TEMPLATE)
             self.assertIsNone(dlg._limit_dialog)
 
@@ -233,7 +235,7 @@ class TestDataUsageTracker(unittest.TestCase):
                 Qt.NoModifier,
             )
             dlg.handle_svg_mouse_press(row_event)
-            self.assertEqual(dlg.height(), 418)
+            self.assertEqual(dlg.height(), 548)
             limit_dlg = dlg._limit_dialog
             self.assertIsNotNone(limit_dlg)
             self.assertTrue(limit_dlg.isVisible())

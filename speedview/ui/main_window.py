@@ -841,22 +841,29 @@ class MainWindow(QWidget):
             (self, "background_update_ready", self._on_background_update_ready),
         )
         for obj, sig_name, slot in pairs:
-            if obj is None or not hasattr(obj, sig_name):
+            if obj is None:
+                continue
+            sig = getattr(obj, sig_name, None)
+            disc = getattr(sig, "disconnect", None)
+            if not callable(disc):
                 continue
             try:
-                getattr(obj, sig_name).disconnect(slot)
-            except (TypeError, RuntimeError):
+                disc(slot)
+            except (TypeError, RuntimeError, AttributeError):
                 pass
 
     def _safe_close_child(self, win, signal_slots=()):
         if not self._is_alive(win):
             return
         for sig_name, slot in signal_slots:
-            if hasattr(win, sig_name):
-                try:
-                    getattr(win, sig_name).disconnect(slot)
-                except (TypeError, RuntimeError):
-                    pass
+            sig = getattr(win, sig_name, None)
+            disc = getattr(sig, "disconnect", None)
+            if not callable(disc):
+                continue
+            try:
+                disc(slot)
+            except (TypeError, RuntimeError, AttributeError):
+                pass
         try:
             win.close()
         except RuntimeError:

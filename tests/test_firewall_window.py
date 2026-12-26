@@ -2,6 +2,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
 from speedview.controllers.network_controller import NetworkController
@@ -12,27 +13,19 @@ from speedview.ui.firewall_window import FirewallWindow
 from speedview.ui.main_window import MainWindow
 
 
-class _DummySignal:
-    def connect(self, slot):
-        self._slot = slot
-
-
-class _DummySpeedController:
-    def __init__(self):
-        self.speed_updated = _DummySignal()
-        self.test_completed = _DummySignal()
+class _StubSpeedController(QObject):
+    speed_updated = pyqtSignal(float, float)
+    test_completed = pyqtSignal(float, float)
 
     def get_current_speeds(self):
         return (12.0, 3.0)
 
 
-class _DummyNetworkController(NetworkController):
+class _StubNetworkController(NetworkController):
     def __init__(self):
         super().__init__()
         self.connection_status = "Connected"
         self._signal_strength = 4
-        self.connection_updated = _DummySignal()
-        self.signal_strength_updated = _DummySignal()
 
     def get_connection_info(self, *_args, **_kwargs):
         return ("WiFi", "5GHz")
@@ -147,8 +140,8 @@ class TestFirewallWindow(unittest.TestCase):
         with patch("speedview.ui.main_window.SystemTray"):
             mw = MainWindow(
                 settings=settings,
-                speed_controller=_DummySpeedController(),
-                network_controller=_DummyNetworkController(),
+                speed_controller=_StubSpeedController(),
+                network_controller=_StubNetworkController(),
             )
             mw.show()
             with patch("speedview.ui.firewall_window.FirewallWindow.refresh_apps"):
