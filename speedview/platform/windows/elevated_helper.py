@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import sys
 import time
@@ -10,6 +11,8 @@ from speedview.platform.windows.network_kill import terminate_executable_connect
 from speedview.platform.windows.qos_provider import WindowsQosProvider
 from speedview.platform.windows.wfp_provider import WindowsWfpProvider
 from speedview.services.win_ops import validate_existing_executable
+
+logger = logging.getLogger(__name__)
 
 
 def _write_result(out_path: str, data: Dict[str, Any]) -> None:
@@ -67,16 +70,26 @@ def execute_elevated_request(req: Dict[str, Any]) -> Dict[str, Any]:
             )
 
         wfp_count = 0
+        wfp_error = ""
         if payload.get("use_wfp"):
-            wfp = WindowsWfpProvider()
-            if action == "Block":
-                wfp_count = wfp.block_app(exe, display_name)
-            elif action == "Allow":
-                wfp.unblock_app(exe)
+            try:
+                wfp = WindowsWfpProvider()
+                if action == "Block":
+                    wfp_count = int(wfp.block_app(exe, display_name))
+                elif action == "Allow":
+                    wfp.unblock_app(exe)
+            except Exception as exc:
+                wfp_error = str(exc)
+                logger.warning("Elevated WFP enforcement skipped for %s: %s", exe, exc)
 
         killed = 0
+        kill_error = ""
         if payload.get("kill_connections") and action == "Block":
-            killed = terminate_executable_connections(exe)
+            try:
+                killed = int(terminate_executable_connections(exe))
+            except Exception as exc:
+                kill_error = str(exc)
+                logger.warning("Elevated socket termination skipped for %s: %s", exe, exc)
 
         return {
             "ok": True,
@@ -84,6 +97,8 @@ def execute_elevated_request(req: Dict[str, Any]) -> Dict[str, Any]:
             "overridden_rules": overridden,
             "wfp_filters": wfp_count,
             "terminated_connections": killed,
+            "wfp_error": wfp_error,
+            "kill_error": kill_error,
         }
 
     if op == "firewall_remove":

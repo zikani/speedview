@@ -53,7 +53,7 @@ def is_admin() -> bool:
     """Return True if the current process already runs with Administrator privileges."""
     if is_windows():
         try:
-            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+            return bool(_get_shell32().IsUserAnAdmin())
         except Exception:
             return False
     geteuid = getattr(os, "geteuid", None)
@@ -61,6 +61,8 @@ def is_admin() -> bool:
 
 
 _ADVAPI32_DLL: Any = None
+_SHELL32_DLL: Any = None
+_KERNEL32_DLL: Any = None
 
 
 def _get_advapi32() -> Any:
@@ -81,6 +83,35 @@ def _get_advapi32() -> Any:
         dll.CloseServiceHandle.argtypes = [handle_type]
         _ADVAPI32_DLL = dll
     return _ADVAPI32_DLL
+
+
+def _get_shell32() -> Any:
+    """Lazily load and cache shell32.dll with 64-bit-safe function signatures."""
+    global _SHELL32_DLL
+    if _SHELL32_DLL is None:
+        dll = ctypes.WinDLL("shell32", use_last_error=True)
+        dll.IsUserAnAdmin.argtypes = []
+        dll.IsUserAnAdmin.restype = ctypes.c_int
+        dll.ShellExecuteExW.argtypes = [ctypes.c_void_p]
+        dll.ShellExecuteExW.restype = ctypes.c_int
+        _SHELL32_DLL = dll
+    return _SHELL32_DLL
+
+
+def _get_kernel32() -> Any:
+    """Lazily load and cache kernel32.dll with 64-bit-safe HANDLE signatures."""
+    global _KERNEL32_DLL
+    if _KERNEL32_DLL is None:
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle_type = ctypes.c_void_p
+        dll.WaitForSingleObject.argtypes = [handle_type, ctypes.c_uint32]
+        dll.WaitForSingleObject.restype = ctypes.c_uint32
+        dll.GetExitCodeProcess.argtypes = [handle_type, ctypes.POINTER(ctypes.c_ulong)]
+        dll.GetExitCodeProcess.restype = ctypes.c_int
+        dll.CloseHandle.argtypes = [handle_type]
+        dll.CloseHandle.restype = ctypes.c_int
+        _KERNEL32_DLL = dll
+    return _KERNEL32_DLL
 
 
 def check_windows_service_running(service_name: str) -> Optional[bool]:
@@ -333,8 +364,8 @@ def run_elevated_provider_op(
         ERROR_CANCELLED = 1223
         WAIT_OBJECT_0 = 0x00000000
 
-        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        shell32 = _get_shell32()
+        kernel32 = _get_kernel32()
 
         sei = _SHELLEXECUTEINFOW()
         sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)
@@ -412,8 +443,8 @@ def launch_elevated_detached(argv: List[str]) -> None:
     SW_HIDE = 0
     ERROR_CANCELLED = 1223
 
-    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32 = _get_shell32()
+    kernel32 = _get_kernel32()
 
     sei = _SHELLEXECUTEINFOW()
     sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)

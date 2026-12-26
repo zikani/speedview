@@ -30,6 +30,8 @@ class TestApplicationLifecycle(unittest.TestCase):
 
             mw = MainWindow(settings=settings, data_usage_tracker=tracker)
             mw.show()
+            fake_tray = MagicMock()
+            mw.tray = fake_tray
 
             with patch.object(mw.speed_controller, "stop", wraps=mw.speed_controller.stop) as sp_stop, \
                  patch.object(mw.network_controller, "stop", wraps=mw.network_controller.stop) as nc_stop, \
@@ -40,6 +42,10 @@ class TestApplicationLifecycle(unittest.TestCase):
             sp_stop.assert_called_once()
             nc_stop.assert_called_once()
             db_close.assert_called_once()
+            fake_tray.cleanup.assert_called_once()
+            self.assertIsNone(mw.tray)
+            self.assertFalse(mw._startup_update_timer.isActive())
+            self.assertFalse(mw._startup_bw_timer.isActive())
             self.assertIsNone(mw.floating_window)
             self.assertTrue(mw._force_quit)
             mw.deleteLater()

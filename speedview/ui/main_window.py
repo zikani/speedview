@@ -105,6 +105,7 @@ class MainWindow(QWidget):
         self._checking_updates = False
         self._pending_updater = None
         self._update_thread = None
+        self._bg_threads = []
         self._svg_initialized = False
         self._last_svg_state = None
 
@@ -128,8 +129,15 @@ class MainWindow(QWidget):
         self.update_timer.timeout.connect(self.start_background_update_check)
         # Poll timer every 6h; UpdateChecker enforces the 3-day GitHub API cooldown
         self.update_timer.start(6 * 60 * 60 * 1000)
-        QTimer.singleShot(2500, self.start_background_update_check)
-        QTimer.singleShot(1200, self._start_background_bandwidth_reconcile)
+        self._startup_update_timer = QTimer(self)
+        self._startup_update_timer.setSingleShot(True)
+        self._startup_update_timer.timeout.connect(self.start_background_update_check)
+        self._startup_update_timer.start(2500)
+
+        self._startup_bw_timer = QTimer(self)
+        self._startup_bw_timer.setSingleShot(True)
+        self._startup_bw_timer.timeout.connect(self._start_background_bandwidth_reconcile)
+        self._startup_bw_timer.start(1200)
 
         self._expiring_timers = False
         self.housekeeping_timer = QTimer(self)
@@ -142,6 +150,13 @@ class MainWindow(QWidget):
             self.toggle_float_mode(force=True)
         elif self.settings.start_minimized:
             self.hide()
+
+    def _spawn_bg_thread(self, target):
+        self._bg_threads = [t for t in self._bg_threads if t.is_alive()]
+        thread = threading.Thread(target=target, daemon=True)
+        self._bg_threads.append(thread)
+        thread.start()
+        return thread
 
     def _start_background_bandwidth_reconcile(self):
         if self._force_quit or self.bandwidth_service is None:
@@ -159,7 +174,7 @@ class MainWindow(QWidget):
             except Exception as exc:
                 logging.debug("Background bandwidth reconciliation skipped: %s", exc)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._spawn_bg_thread(_worker)
 
     def _check_expired_rule_timers(self):
         if self._force_quit or self._expiring_timers or self.rule_timer_service is None:
@@ -181,7 +196,7 @@ class MainWindow(QWidget):
             finally:
                 self._expiring_timers = False
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._spawn_bg_thread(_worker)
 
     def setup_ui(self):
         """Initialize the frameless translucent SVG user interface (no menu bar or box background)."""
@@ -568,7 +583,9 @@ class MainWindow(QWidget):
         if self.settings.minimize_to_tray and self.tray is None:
             self.init_system_tray()
         elif not self.settings.minimize_to_tray and self.tray is not None:
-            if hasattr(self.tray, 'hide'):
+            if hasattr(self.tray, 'cleanup'):
+                self.tray.cleanup()
+            elif hasattr(self.tray, 'hide'):
                 self.tray.hide()
             self.tray = None
 
@@ -599,7 +616,7 @@ class MainWindow(QWidget):
 
     def open_data_usage(self, close_main=False):
         """Open the SVG Data Usage window showing App | Data | Date and Daily/Monthly totals."""
-        if self._usage_dialog is None:
+        if not self._is_alive(self._usage_dialog):
             self._usage_dialog = DataUsageDialog(
                 tracker=self.data_usage_tracker,
                 bandwidth_service=self.bandwidth_service,
@@ -813,6 +830,38 @@ class MainWindow(QWidget):
         if app is not None:
             app.quit()
 
+    def _disconnect_controller_signals(self):
+        pairs = (
+            (self.speed_controller, "speed_updated", self.update_speed_display),
+            (self.speed_controller, "bytes_transferred", self.on_bytes_transferred),
+            (self.speed_controller, "test_completed", self.on_speed_test_complete),
+            (self.network_controller, "connection_updated", self.on_connection_updated),
+            (self.network_controller, "signal_strength_updated", self.on_signal_strength_updated),
+            (self.network_controller, "latency_updated", self.on_latency_updated),
+            (self, "background_update_ready", self._on_background_update_ready),
+        )
+        for obj, sig_name, slot in pairs:
+            if obj is None or not hasattr(obj, sig_name):
+                continue
+            try:
+                getattr(obj, sig_name).disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+
+    def _safe_close_child(self, win, signal_slots=()):
+        if not self._is_alive(win):
+            return
+        for sig_name, slot in signal_slots:
+            if hasattr(win, sig_name):
+                try:
+                    getattr(win, sig_name).disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+        try:
+            win.close()
+        except RuntimeError:
+            pass
+
     def closeEvent(self, event):
         """Honor close_to_tray setting; shut down workers, timers, and SQLite tracker on exit."""
         save_window_position(self, self.settings, "main", persist=False)
@@ -834,23 +883,22 @@ class MainWindow(QWidget):
                 return
 
         self._suppress_child_float = True
-        if hasattr(self, 'connection_timer'):
-            try:
-                self.connection_timer.stop()
-            except RuntimeError:
-                pass
-        if hasattr(self, 'update_timer'):
-            try:
-                self.update_timer.stop()
-            except RuntimeError:
-                pass
-        if hasattr(self, 'housekeeping_timer'):
-            try:
-                self.housekeeping_timer.stop()
-            except RuntimeError:
-                pass
+        for timer_attr in (
+            'connection_timer',
+            'update_timer',
+            '_startup_update_timer',
+            '_startup_bw_timer',
+            'housekeeping_timer',
+        ):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
 
         self._disconnect_test_signals()
+        self._disconnect_controller_signals()
 
         if hasattr(self.speed_controller, 'stop'):
             try:
@@ -872,6 +920,10 @@ class MainWindow(QWidget):
 
         if self._update_thread is not None and self._update_thread.is_alive():
             self._update_thread.join(timeout=1.5)
+        for bg_thread in list(self._bg_threads):
+            if bg_thread.is_alive():
+                bg_thread.join(timeout=1.0)
+        self._bg_threads.clear()
 
         if self.accounting_service is not None and hasattr(self.accounting_service, 'shutdown'):
             try:
@@ -891,16 +943,32 @@ class MainWindow(QWidget):
             except Exception as e:
                 logging.warning("Error shutting down bandwidth service: %s", e)
 
-        if self.tray is not None and hasattr(self.tray, 'hide'):
-            self.tray.hide()
-        if self._is_alive(self.floating_window):
-            self.floating_window.close()
-        if self._is_alive(self._firewall_window):
-            self._firewall_window.close()
-        if self._is_alive(self._usage_dialog):
-            self._usage_dialog.close()
-        if self._is_alive(self._test_dialog):
-            self._test_dialog.close()
+        if self.tray is not None:
+            if hasattr(self.tray, 'cleanup'):
+                self.tray.cleanup()
+            elif hasattr(self.tray, 'hide'):
+                self.tray.hide()
+            self.tray = None
+
+        self._safe_close_child(
+            self.floating_window,
+            (("expand_requested", self._on_floating_expand), ("closed", self._on_floating_closed)),
+        )
+        self.floating_window = None
+        self._safe_close_child(self._firewall_window)
+        self._firewall_window = None
+        self._safe_close_child(self._usage_dialog, (("closed", self._on_child_closed_open_float),))
+        self._usage_dialog = None
+        self._safe_close_child(self._test_dialog, (("closed", self._on_child_closed_open_float),))
+        self._test_dialog = None
+
+        if self._is_alive(getattr(self, 'svg_widget', None)):
+            try:
+                if 'mousePressEvent' in getattr(self.svg_widget, '__dict__', {}):
+                    del self.svg_widget.mousePressEvent
+            except Exception:
+                pass
+
         event.accept()
 
         app = QApplication.instance()

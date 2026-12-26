@@ -446,6 +446,7 @@ class FirewallService:
         overridden_names: List[str] = []
         wfp_count = 0
         killed_count = 0
+        substep_errors: List[str] = []
 
         if not (do_kill or do_override or do_wfp):
             self.provider.upsert_app_rules(
@@ -469,6 +470,10 @@ class FirewallService:
             overridden_names = list(res.get("overridden_rules") or [])
             wfp_count = int(res.get("wfp_filters") or 0)
             killed_count = int(res.get("terminated_connections") or 0)
+            if res.get("wfp_error"):
+                substep_errors.append(f"Kernel filter warning: {res['wfp_error']}")
+            if res.get("kill_error"):
+                substep_errors.append(f"Disconnect warning: {res['kill_error']}")
             if overridden_names:
                 self.override_store.record_overridden(canon, overridden_names)
 
@@ -490,6 +495,7 @@ class FirewallService:
             action == "Block" and do_wfp and bool(getattr(self.wfp_provider, "is_app_blocked", lambda _p: False)(canon))
         )
         verified.external_rules_overridden = len(overridden_names)
+        verified.last_error = "; ".join(substep_errors) if substep_errors else None
         return verified
 
     def allow_app(

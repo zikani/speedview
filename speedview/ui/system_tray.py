@@ -3,6 +3,11 @@ from PyQt5.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, QFontMetrics
 from PyQt5.QtCore import Qt
 from speedview.utils.svg_utils import convert_speed
 
+try:
+    from PyQt5 import sip as _qt_sip
+except ImportError:
+    _qt_sip = None
+
 
 class SystemTray:
     def __init__(self, main_window):
@@ -103,10 +108,69 @@ class SystemTray:
         self.tray_icon.showMessage(title, message, icon, msecs)
 
     def hide(self):
-        self.tray_icon.hide()
+        if self._is_alive(self.tray_icon):
+            try:
+                self.tray_icon.hide()
+            except RuntimeError:
+                pass
 
     def show(self):
-        self.tray_icon.show()
+        if self._is_alive(self.tray_icon):
+            try:
+                self.tray_icon.show()
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _is_alive(obj):
+        if obj is None:
+            return False
+        if _qt_sip is not None:
+            try:
+                return not _qt_sip.isdeleted(obj)
+            except TypeError:
+                return True
+        return True
+
+    def cleanup(self):
+        """Detach menu, disconnect signals, hide icon, and deleteLater safely."""
+        icon = getattr(self, "tray_icon", None)
+        menu = getattr(self, "tray_menu", None)
+        self.tray_icon = None
+        self.tray_menu = None
+
+        if self._is_alive(icon):
+            try:
+                icon.activated.disconnect(self.tray_icon_activated)
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                icon.hide()
+            except RuntimeError:
+                pass
+            try:
+                icon.setContextMenu(None)
+            except RuntimeError:
+                pass
+            try:
+                icon.deleteLater()
+            except RuntimeError:
+                pass
+
+        if self._is_alive(menu):
+            try:
+                for action in list(menu.actions()):
+                    try:
+                        action.triggered.disconnect()
+                    except (TypeError, RuntimeError):
+                        pass
+                menu.clear()
+            except RuntimeError:
+                pass
+            try:
+                menu.deleteLater()
+            except RuntimeError:
+                pass
 
     def tray_icon_activated(self, reason):
         """Handle tray icon activation."""

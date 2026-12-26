@@ -42,17 +42,28 @@ _WFP_BLOCK_LAYERS = (
 
 FWPM_SUBLAYER_FLAG_PERSISTENT = 0x00000001
 FWPM_FILTER_FLAG_PERSISTENT = 0x00000001
-FWPM_FILTER_FLAG_INDEXED = 0x00000004
+FWPM_FILTER_FLAG_INDEXED = 0x00000040
 FWP_MATCH_EQUAL = 0
 FWP_UINT64 = 4
-FWP_BYTE_BLOB_TYPE = 7
+FWP_BYTE_BLOB_TYPE = 12
 FWP_EMPTY = 0
 FWP_ACTION_BLOCK = 0x00000001 | 0x00001000  # FWP_ACTION_FLAG_TERMINATING | 1 -> 0x1001
 RPC_C_AUTHN_WINNT = 10
 FWP_E_ALREADY_EXISTS = 0x80320009
 FWP_E_FILTER_NOT_FOUND = 0x80320003
 FWP_E_SUBLAYER_NOT_FOUND = 0x80320007
+FWP_E_INVALID_FLAGS = 0x8032000E
+FWP_E_INVALID_PARAMETER = 0x8032000D
+E_INVALIDARG = 0x80070057
 MAX_WFP_FILTER_WEIGHT = 0xFFFFFFFFFFFFFFFF
+
+
+def _strip_verbatim_prefix(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
 
 
 class _GUID(ctypes.Structure):
@@ -267,22 +278,23 @@ class _Win32WfpBackend:
             raise WindowsProviderError(f"FwpmSubLayerAdd0 failed (0x{rc:08X})", hresult=rc)
 
     def block_app(self, canonical_exe: str, display_name: str = "") -> int:
+        wfp_exe = _strip_verbatim_prefix(canonical_exe)
         engine = self._open_engine()
         app_id_ptr = ctypes.POINTER(_FWP_BYTE_BLOB)()
         in_tx = False
         try:
             in_tx = self._begin_tx(engine)
             self._ensure_sublayer(engine)
-            rc = self._dll.FwpmGetAppIdFromFileName0(canonical_exe, ctypes.byref(app_id_ptr))
+            rc = self._dll.FwpmGetAppIdFromFileName0(wfp_exe, ctypes.byref(app_id_ptr))
             if rc != 0 or not app_id_ptr:
                 raise WindowsProviderError(
-                    f"FwpmGetAppIdFromFileName0 failed for {canonical_exe} (0x{rc:08X})",
+                    f"FwpmGetAppIdFromFileName0 failed for {wfp_exe} (0x{rc:08X})",
                     hresult=rc,
                 )
 
             uuids = build_wfp_filter_uuids(canonical_exe)
             added = 0
-            label = display_name or canonical_exe
+            label = display_name or wfp_exe
             max_weight = ctypes.c_uint64(MAX_WFP_FILTER_WEIGHT)
             for suffix, layer_uuid in _WFP_BLOCK_LAYERS:
                 filt_uuid = uuids[suffix]
@@ -299,7 +311,7 @@ class _Win32WfpBackend:
                 filt = _FWPM_FILTER0()
                 filt.filterKey = filt_guid
                 filt.displayData.name = f"SpeedView WFP Block ({label} - {suffix})"
-                filt.displayData.description = f"Kernel ALE block for {canonical_exe}"
+                filt.displayData.description = f"Kernel ALE block for {wfp_exe}"
                 filt.flags = FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_INDEXED
                 filt.layerKey = _GUID.from_uuid(layer_uuid)
                 filt.subLayerKey = _GUID.from_uuid(SPEEDVIEW_WFP_SUBLAYER_UUID)
@@ -311,6 +323,9 @@ class _Win32WfpBackend:
 
                 filter_id = ctypes.c_uint64(0)
                 add_rc = self._dll.FwpmFilterAdd0(engine, ctypes.byref(filt), None, ctypes.byref(filter_id))
+                if add_rc in (FWP_E_INVALID_FLAGS, FWP_E_INVALID_PARAMETER, E_INVALIDARG):
+                    filt.flags = FWPM_FILTER_FLAG_PERSISTENT
+                    add_rc = self._dll.FwpmFilterAdd0(engine, ctypes.byref(filt), None, ctypes.byref(filter_id))
                 if add_rc != 0:
                     raise WindowsProviderError(
                         f"FwpmFilterAdd0 failed on {suffix} (0x{add_rc:08X})",
@@ -326,7 +341,8 @@ class _Win32WfpBackend:
                 self._abort_tx(engine)
             if app_id_ptr:
                 raw_ptr = ctypes.c_void_p(ctypes.cast(app_id_ptr, ctypes.c_void_p).value)
-                self._dll.FwpmFreeMemory0(ctypes.byref(raw_ptr))
+                if raw_ptr.value:
+                    self._dll.FwpmFreeMemory0(ctypes.byref(raw_ptr))
             self._close_engine(engine)
 
     def unblock_app(self, canonical_exe: str) -> int:
@@ -362,7 +378,8 @@ class _Win32WfpBackend:
                 if rc == 0 and filt_ptr:
                     found += 1
                     raw_ptr = ctypes.c_void_p(ctypes.cast(filt_ptr, ctypes.c_void_p).value)
-                    self._dll.FwpmFreeMemory0(ctypes.byref(raw_ptr))
+                    if raw_ptr.value:
+                        self._dll.FwpmFreeMemory0(ctypes.byref(raw_ptr))
             return found == len(uuids)
         finally:
             self._close_engine(engine)

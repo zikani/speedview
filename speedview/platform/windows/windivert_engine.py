@@ -462,7 +462,28 @@ class WindivertEngine:
     def _default_divert_factory(self) -> Any:
         import pydivert  # type: ignore
 
-        handle = pydivert.WinDivert(ENGINE_FILTER).open()
+        handle = None
+        last_exc = None
+        for filt in (ENGINE_FILTER, "tcp or udp"):
+            candidate = None
+            try:
+                candidate = pydivert.WinDivert(filt)
+                opened = candidate.open()
+                handle = opened if opened is not None else candidate
+                if filt != ENGINE_FILTER:
+                    logger.warning("WinDivert opened with fallback filter %r after %r failed: %s", filt, ENGINE_FILTER, last_exc)
+                break
+            except Exception as exc:
+                last_exc = exc
+                if candidate is not None:
+                    try:
+                        candidate.close()
+                    except Exception:
+                        pass
+                handle = None
+        if handle is None:
+            raise last_exc or RuntimeError("Failed to open WinDivert handle.")
+
         # Tune driver queue lengths/buffers for high-throughput burst stability
         param_enum = getattr(pydivert, "Param", None)
         set_param = getattr(handle, "set_param", None)
@@ -730,7 +751,10 @@ class WindivertEngine:
                     continue
 
                 try:
-                    packet = self._divert.recv(timeout=RECV_TIMEOUT_SECONDS)
+                    try:
+                        packet = self._divert.recv(timeout=RECV_TIMEOUT_SECONDS)
+                    except TypeError:
+                        packet = self._divert.recv()
                 except TimeoutError:
                     packet = None
                 except Exception as exc:

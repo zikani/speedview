@@ -488,8 +488,13 @@ class DataUsageDialog(QWidget):
             except RuntimeError:
                 pass
             self._limit_dialog = None
-        if self._sync_worker is not None and self._sync_worker.isRunning():
-            self._sync_worker.wait(2500)
+        if self._sync_worker is not None:
+            try:
+                self._sync_worker.completed.disconnect(self._on_sync_completed)
+            except (TypeError, RuntimeError):
+                pass
+            if self._sync_worker.isRunning():
+                self._sync_worker.wait(2500)
         self.closed.emit()
         event.accept()
 

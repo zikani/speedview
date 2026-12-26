@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 import logging
 import os
 import platform
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 from speedview.models.firewall_app import canonical_identity_key, canonicalize_executable_path
@@ -21,6 +22,21 @@ from speedview.platform.windows.com_runtime import (
 logger = logging.getLogger(__name__)
 
 SPEEDVIEW_FIREWALL_GROUP = "SpeedView Network Monitor"
+
+
+def _strip_verbatim_prefix(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def _expand_windows_env_vars(raw_path: str) -> str:
+    if "%" not in raw_path:
+        return raw_path
+    env_ci = {k.upper(): v for k, v in os.environ.items()}
+    return re.sub(r"%([^%]+)%", lambda m: env_ci.get(m.group(1).upper(), m.group(0)), raw_path)
 
 # Windows Firewall COM constants (INetFwPolicy2 / INetFwRule)
 NET_FW_PROFILE2_DOMAIN = 1
@@ -108,8 +124,23 @@ class WindowsFirewallComProvider:
             import pythoncom  # type: ignore
 
             dispid = oleobj.GetIDsOfNames("FirewallEnabled")
-            oleobj.Invoke(dispid, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, int(profile_bit), bool(enabled))
-            return
+            try:
+                oleobj.Invoke(dispid, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, int(profile_bit), bool(enabled))
+                return
+            except Exception as invoke_exc:
+                invoke_types = getattr(oleobj, "InvokeTypes", None)
+                if callable(invoke_types):
+                    invoke_types(
+                        dispid,
+                        0,
+                        pythoncom.DISPATCH_PROPERTYPUT,
+                        (pythoncom.VT_EMPTY, 0),
+                        ((pythoncom.VT_I4, 1), (pythoncom.VT_BOOL, 1)),
+                        int(profile_bit),
+                        bool(enabled),
+                    )
+                    return
+                raise invoke_exc
         raise WindowsProviderError("INetFwPolicy2 object does not expose FirewallEnabled property setter.")
 
     @staticmethod
@@ -143,7 +174,10 @@ class WindowsFirewallComProvider:
         try:
             with self._use_com_apartment():
                 policy = self._dispatch_com("HNetCfg.FwPolicy2")
-                cur_mask = int(getattr(policy, "CurrentProfileTypes", 0) or 0)
+                try:
+                    cur_mask = int(getattr(policy, "CurrentProfileTypes", 0) or 0)
+                except Exception:
+                    cur_mask = 0
                 profiles = (
                     (NET_FW_PROFILE2_DOMAIN, "Domain"),
                     (NET_FW_PROFILE2_PRIVATE, "Private"),
@@ -272,27 +306,37 @@ class WindowsFirewallComProvider:
             with self._use_com_apartment():
                 policy = self._dispatch_com("HNetCfg.FwPolicy2")
                 for rule in policy.Rules:
-                    rname = str(getattr(rule, "Name", "") or "")
-                    rgroup = str(getattr(rule, "Grouping", "") or "")
-                    if rgroup == SPEEDVIEW_FIREWALL_GROUP or rname.startswith("SpeedView_App_"):
+                    if rule is None:
                         continue
+                    try:
+                        rname = str(getattr(rule, "Name", "") or "")
+                        rgroup = str(getattr(rule, "Grouping", "") or "")
+                        if rgroup == SPEEDVIEW_FIREWALL_GROUP or rname.startswith("SpeedView_App_"):
+                            continue
 
-                    if name_set:
-                        if rname not in name_set:
-                            continue
-                    else:
-                        prog_canon = canonicalize_executable_path(getattr(rule, "ApplicationName", ""))
-                        if not prog_canon or canonical_identity_key(prog_canon) != target_key:
-                            continue
-                        if desired_action:
-                            raw_act = getattr(rule, "Action", None)
-                            act_norm = "allow" if raw_act in (NET_FW_ACTION_ALLOW, "Allow", "1", 1) else "block"
-                            if act_norm != desired_action:
+                        if name_set:
+                            if rname not in name_set:
                                 continue
+                        else:
+                            raw_prog = str(getattr(rule, "ApplicationName", "") or "")
+                            if not raw_prog:
+                                continue
+                            expanded_prog = _expand_windows_env_vars(raw_prog)
+                            prog_canon = canonicalize_executable_path(expanded_prog)
+                            if not prog_canon or canonical_identity_key(prog_canon) != target_key:
+                                continue
+                            if desired_action:
+                                raw_act = getattr(rule, "Action", None)
+                                act_norm = "allow" if raw_act in (NET_FW_ACTION_ALLOW, "Allow", "1", 1) else "block"
+                                if act_norm != desired_action:
+                                    continue
 
-                    if bool(getattr(rule, "Enabled", False)) != bool(enabled):
-                        rule.Enabled = bool(enabled)
-                        modified.append(rname)
+                        if bool(getattr(rule, "Enabled", False)) != bool(enabled):
+                            rule.Enabled = bool(enabled)
+                            modified.append(rname)
+                    except Exception as rule_exc:
+                        logger.debug("Skipping unreadable COM rule during external toggle: %s", rule_exc)
+                        continue
         except Exception as exc:
             raise map_com_exception(exc, "Updating external Windows Firewall rules") from exc
 
@@ -343,12 +387,18 @@ class WindowsFirewallComProvider:
                 rules_collection = policy.Rules
                 out: List[dict] = []
                 for rule in rules_collection:
-                    prog = getattr(rule, "ApplicationName", None)
-                    name = str(getattr(rule, "Name", "") or "")
-                    grouping = str(getattr(rule, "Grouping", "") or "")
-                    if not prog and grouping != SPEEDVIEW_FIREWALL_GROUP and not name.startswith("SpeedView_App_"):
+                    if rule is None:
                         continue
-                    out.append(self._serialize_com_rule(rule))
+                    try:
+                        prog = getattr(rule, "ApplicationName", None)
+                        name = str(getattr(rule, "Name", "") or "")
+                        grouping = str(getattr(rule, "Grouping", "") or "")
+                        if not prog and grouping != SPEEDVIEW_FIREWALL_GROUP and not name.startswith("SpeedView_App_"):
+                            continue
+                        out.append(self._serialize_com_rule(rule))
+                    except Exception as rule_exc:
+                        logger.debug("Skipping unreadable Windows Firewall COM rule: %s", rule_exc)
+                        continue
                 return out
         except Exception as exc:
             raise map_com_exception(exc, "Enumerating Windows Firewall rules") from exc
@@ -431,7 +481,8 @@ class WindowsFirewallComProvider:
             )
 
         action_val = NET_FW_ACTION_ALLOW if action == "Allow" else NET_FW_ACTION_BLOCK
-        desc = f"SpeedView per-application {action} rule for {display_name or executable_path}"
+        com_exe = _strip_verbatim_prefix(executable_path)
+        desc = f"SpeedView per-application {action} rule for {display_name or com_exe}"
 
         try:
             with self._use_com_apartment():
@@ -441,7 +492,7 @@ class WindowsFirewallComProvider:
                     rule_name = f"{rule_prefix}_{suffix}"
                     existing = self._find_com_rule(rules_collection, rule_name)
                     if existing is not None:
-                        existing.ApplicationName = executable_path
+                        existing.ApplicationName = com_exe
                         existing.Protocol = NET_FW_IP_PROTOCOL_ANY
                         existing.Direction = dir_val
                         existing.Action = action_val
@@ -453,13 +504,16 @@ class WindowsFirewallComProvider:
                         rule = self._dispatch_com("HNetCfg.FWRule")
                         rule.Name = rule_name
                         rule.Description = desc
-                        rule.ApplicationName = executable_path
+                        rule.ApplicationName = com_exe
                         rule.Protocol = NET_FW_IP_PROTOCOL_ANY
                         rule.Direction = dir_val
                         rule.Action = action_val
                         rule.Profiles = NET_FW_PROFILE2_ALL
                         rule.Grouping = SPEEDVIEW_FIREWALL_GROUP
-                        rule.EdgeTraversal = False
+                        try:
+                            rule.EdgeTraversal = False
+                        except Exception:
+                            pass
                         rule.Enabled = True
                         rules_collection.Add(rule)
         except Exception as exc:
@@ -528,10 +582,15 @@ class WindowsFirewallComProvider:
                 rules_collection = policy.Rules
                 to_remove: List[str] = []
                 for rule in rules_collection:
-                    name = str(getattr(rule, "Name", "") or "")
-                    grouping = str(getattr(rule, "Grouping", "") or "")
-                    if grouping == SPEEDVIEW_FIREWALL_GROUP or name.startswith("SpeedView_App_"):
-                        to_remove.append(name)
+                    if rule is None:
+                        continue
+                    try:
+                        name = str(getattr(rule, "Name", "") or "")
+                        grouping = str(getattr(rule, "Grouping", "") or "")
+                        if grouping == SPEEDVIEW_FIREWALL_GROUP or name.startswith("SpeedView_App_"):
+                            to_remove.append(name)
+                    except Exception:
+                        continue
                 for name in to_remove:
                     rules_collection.Remove(name)
                     removed += 1
@@ -583,6 +642,8 @@ class WindowsFirewallComProvider:
                 "overridden_rules": list(resp.get("overridden_rules") or []),
                 "wfp_filters": int(resp.get("wfp_filters") or 0),
                 "terminated_connections": int(resp.get("terminated_connections") or 0),
+                "wfp_error": str(resp.get("wfp_error") or ""),
+                "kill_error": str(resp.get("kill_error") or ""),
             }
 
         rules = self.upsert_app_rules(
@@ -601,6 +662,7 @@ class WindowsFirewallComProvider:
             )
 
         wfp_count = 0
+        wfp_error = ""
         if use_wfp:
             from speedview.platform.windows.wfp_provider import WindowsWfpProvider
 
@@ -614,9 +676,11 @@ class WindowsFirewallComProvider:
                 elif action == "Allow" and wfp.is_available():
                     wfp.unblock_app(executable_path)
             except Exception as exc:
+                wfp_error = str(exc)
                 logger.warning("WFP enforcement skipped for %s: %s", executable_path, exc)
 
         killed = 0
+        kill_error = ""
         if kill_connections and action == "Block":
             from speedview.platform.windows.network_kill import terminate_executable_connections
 
@@ -624,6 +688,7 @@ class WindowsFirewallComProvider:
             try:
                 killed = int(killer(executable_path))
             except Exception as exc:
+                kill_error = str(exc)
                 logger.warning("Active socket termination error for %s: %s", executable_path, exc)
 
         return {
@@ -631,6 +696,8 @@ class WindowsFirewallComProvider:
             "overridden_rules": overridden,
             "wfp_filters": wfp_count,
             "terminated_connections": killed,
+            "wfp_error": wfp_error,
+            "kill_error": kill_error,
         }
 
     def discover_installed_apps(self) -> List[dict]:

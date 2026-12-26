@@ -200,18 +200,23 @@ class WindowsQosProvider:
                 instances = wmi_svc.ExecQuery(NET_QOS_QUERY)
                 policies: Dict[str, dict] = {}
                 for inst in instances:
-                    name = str(getattr(inst, "Name", "") or "")
-                    if not name.startswith("SpeedView_QoS_"):
+                    if inst is None:
                         continue
-                    bytes_per_sec = int(getattr(inst, "ThrottleRateAction", 0) or 0)
-                    policies[name] = {
-                        "name": name,
-                        "instance_id": str(getattr(inst, "InstanceID", "") or ""),
-                        "policy_store": str(getattr(inst, "PolicyStore", "") or ""),
-                        "app_path": str(getattr(inst, "AppPathNameMatchCondition", "") or ""),
-                        "throttle_bytes_per_sec": bytes_per_sec,
-                        "throttle_bps": bytes_per_sec * 8,
-                    }
+                    try:
+                        name = str(getattr(inst, "Name", "") or "")
+                        if not name.startswith("SpeedView_QoS_"):
+                            continue
+                        bytes_per_sec = int(getattr(inst, "ThrottleRateAction", 0) or 0)
+                        policies[name] = {
+                            "name": name,
+                            "instance_id": str(getattr(inst, "InstanceID", "") or ""),
+                            "policy_store": str(getattr(inst, "PolicyStore", "") or ""),
+                            "app_path": str(getattr(inst, "AppPathNameMatchCondition", "") or ""),
+                            "throttle_bytes_per_sec": bytes_per_sec,
+                            "throttle_bps": bytes_per_sec * 8,
+                        }
+                    except Exception:
+                        continue
                 return True, policies, None
         except Exception as exc:
             mapped = map_com_exception(exc, "Querying Windows QoS policies")
@@ -283,9 +288,14 @@ class WindowsQosProvider:
                 wmi_svc = self._connect_standard_cimv2()
                 existing_inst = None
                 for inst in wmi_svc.ExecQuery(NET_QOS_QUERY):
-                    if str(getattr(inst, "Name", "") or "") == policy_id:
-                        existing_inst = inst
-                        break
+                    if inst is None:
+                        continue
+                    try:
+                        if str(getattr(inst, "Name", "") or "") == policy_id:
+                            existing_inst = inst
+                            break
+                    except Exception:
+                        continue
 
                 if existing_inst is not None:
                     existing_inst.AppPathNameMatchCondition = executable_path
@@ -337,9 +347,14 @@ class WindowsQosProvider:
             with self._use_com_apartment():
                 wmi_svc = self._connect_standard_cimv2()
                 for inst in wmi_svc.ExecQuery(NET_QOS_QUERY):
-                    if str(getattr(inst, "Name", "") or "") == policy_id:
-                        inst.Delete_()
-                        removed = True
+                    if inst is None:
+                        continue
+                    try:
+                        if str(getattr(inst, "Name", "") or "") == policy_id:
+                            inst.Delete_()
+                            removed = True
+                    except Exception:
+                        continue
         except Exception as exc:
             raise map_com_exception(exc, "Removing Windows QoS policy") from exc
 
@@ -362,11 +377,15 @@ class WindowsQosProvider:
         try:
             with self._use_com_apartment():
                 wmi_svc = self._connect_standard_cimv2()
-                targets = [
-                    inst
-                    for inst in wmi_svc.ExecQuery(NET_QOS_QUERY)
-                    if str(getattr(inst, "Name", "") or "").startswith("SpeedView_QoS_")
-                ]
+                targets = []
+                for inst in wmi_svc.ExecQuery(NET_QOS_QUERY):
+                    if inst is None:
+                        continue
+                    try:
+                        if str(getattr(inst, "Name", "") or "").startswith("SpeedView_QoS_"):
+                            targets.append(inst)
+                    except Exception:
+                        continue
                 for inst in targets:
                     inst.Delete_()
                     removed += 1

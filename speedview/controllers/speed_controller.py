@@ -35,7 +35,7 @@ class SpeedController(QObject):
         self.last_adapter_status = "active" if self._last_interface else "aggregate"
         self.test_in_progress = False
 
-        self.timer = QTimer()
+        self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_speed)
         interval_sec = self._coerce_interval_seconds(getattr(self.settings, "update_interval", 1.0))
         self.timer.start(int(round(interval_sec * 1000)))

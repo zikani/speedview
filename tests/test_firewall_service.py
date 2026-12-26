@@ -777,6 +777,133 @@ class TestFirewallService(unittest.TestCase):
             backend.block_app(exe, "KernelApp")
         self.assertEqual((fail_dll.tx_begun, fail_dll.tx_committed, fail_dll.tx_aborted), (1, 0, 1))
 
+    def test_wfp_sdk_constants_verbatim_strip_and_invalid_flag_fallback(self):
+        from speedview.platform.windows.wfp_provider import (
+            FWPM_FILTER_FLAG_INDEXED,
+            FWPM_FILTER_FLAG_PERSISTENT,
+            FWP_BYTE_BLOB_TYPE,
+            FWP_E_INVALID_FLAGS,
+            _FWP_BYTE_BLOB,
+            _Win32WfpBackend,
+        )
+
+        self.assertEqual(FWP_BYTE_BLOB_TYPE, 12)
+        self.assertEqual(FWPM_FILTER_FLAG_INDEXED, 0x00000040)
+
+        seen_paths = []
+        seen_flags = []
+
+        class _RetryDll:
+            def FwpmEngineOpen0(self, _srv, _authn, _auth, _sess, handle_ref):
+                handle_ref._obj.value = 99
+                return 0
+
+            def FwpmEngineClose0(self, _h):
+                return 0
+
+            def FwpmTransactionBegin0(self, _h, _flags):
+                return 0
+
+            def FwpmTransactionCommit0(self, _h):
+                return 0
+
+            def FwpmTransactionAbort0(self, _h):
+                return 0
+
+            def FwpmSubLayerAdd0(self, _h, _sub, _sd):
+                return 0
+
+            def FwpmGetAppIdFromFileName0(self, path, ptr_ref):
+                seen_paths.append(path)
+                ptr_ref._obj.contents = _FWP_BYTE_BLOB()
+                return 0
+
+            def FwpmFreeMemory0(self, _ptr_ref):
+                return None
+
+            def FwpmFilterDeleteByKey0(self, _h, _guid_ref):
+                return 0x80320003
+
+            def FwpmFilterAdd0(self, _h, filt_ref, _sd, _id_ref):
+                flags = filt_ref._obj.flags
+                seen_flags.append(flags)
+                if flags & FWPM_FILTER_FLAG_INDEXED:
+                    return FWP_E_INVALID_FLAGS
+                return 0
+
+        backend = object.__new__(_Win32WfpBackend)
+        backend._dll = _RetryDll()
+        added = backend.block_app("\\\\?\\C:\\Apps\\long.exe", "LongApp")
+        self.assertEqual(added, 4)
+        self.assertEqual(seen_paths, ["C:\\Apps\\long.exe"])
+        self.assertIn(FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_INDEXED, seen_flags)
+        self.assertEqual(seen_flags.count(FWPM_FILTER_FLAG_PERSISTENT), 4)
+
+    def test_elevated_helper_surfaces_wfp_and_kill_errors_without_aborting_com_rules(self):
+        from speedview.platform.windows.elevated_helper import execute_elevated_request
+
+        fake_rules = [{"name": "SpeedView_App_x_IN"}, {"name": "SpeedView_App_x_OUT"}]
+        with patch("speedview.platform.windows.elevated_helper.validate_existing_executable", return_value="C:\\Apps\\a.exe"), \
+             patch("speedview.platform.windows.elevated_helper.WindowsFirewallComProvider") as fw_cls, \
+             patch("speedview.platform.windows.elevated_helper.WindowsWfpProvider") as wfp_cls, \
+             patch("speedview.platform.windows.elevated_helper.terminate_executable_connections", side_effect=RuntimeError("kill boom")):
+            fw_inst = fw_cls.return_value
+            fw_inst.upsert_app_rules.return_value = fake_rules
+            fw_inst.set_external_rules_enabled.return_value = ["Old_Allow"]
+            wfp_cls.return_value.block_app.side_effect = WindowsProviderError("wfp denied")
+
+            resp = execute_elevated_request(
+                {
+                    "op": "firewall_upsert",
+                    "payload": {
+                        "executable_path": "C:\\Apps\\a.exe",
+                        "display_name": "AppA",
+                        "rule_prefix": "SpeedView_App_x",
+                        "action": "Block",
+                        "override_conflicts": True,
+                        "use_wfp": True,
+                        "kill_connections": True,
+                    },
+                }
+            )
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["rules"], fake_rules)
+        self.assertEqual(resp["overridden_rules"], ["Old_Allow"])
+        self.assertEqual(resp["wfp_filters"], 0)
+        self.assertEqual(resp["terminated_connections"], 0)
+        self.assertIn("wfp denied", resp["wfp_error"])
+        self.assertIn("kill boom", resp["kill_error"])
+
+    def test_com_provider_skips_malformed_rules_and_expands_env_vars(self):
+        class _BrokenRule:
+            @property
+            def ApplicationName(self):
+                raise RuntimeError("corrupt COM rule")
+
+        good_exe = "C:\\Windows\\System32\\curl.exe"
+        env_rule = _FakeFwRule(
+            Name="Win_Curl_Allow",
+            Grouping="Core",
+            Enabled=True,
+            Direction=NET_FW_RULE_DIR_OUT,
+            Action=NET_FW_ACTION_ALLOW,
+            ApplicationName="%SystemRoot%\\System32\\curl.exe",
+        )
+        hub = _ComHub(external_rules=[_BrokenRule(), env_rule], admin=True)
+        provider = WindowsFirewallComProvider(
+            platform_name="Windows",
+            service_check_fn=lambda _s: True,
+            is_admin_fn=lambda: True,
+            com_factory=hub.dispatch,
+        )
+        with patch.dict(os.environ, {"SystemRoot": "C:\\Windows"}):
+            rules = provider.list_rules()
+            self.assertEqual(len(rules), 1)
+            self.assertEqual(rules[0]["name"], "Win_Curl_Allow")
+            modified = provider.set_external_rules_enabled(good_exe, action_filter="Allow", enabled=False)
+            self.assertEqual(modified, ["Win_Curl_Allow"])
+            self.assertFalse(env_rule.Enabled)
+
 
 if __name__ == "__main__":
     unittest.main()

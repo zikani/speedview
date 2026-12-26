@@ -1390,7 +1390,7 @@ class FirewallWindow(QWidget):
                 app_entry.terminated_connections = getattr(verified_app, "terminated_connections", 0)
                 app_entry.wfp_blocked = getattr(verified_app, "wfp_blocked", False)
                 app_entry.external_rules_overridden = getattr(verified_app, "external_rules_overridden", 0)
-                app_entry.last_error = None
+                app_entry.last_error = getattr(verified_app, "last_error", None)
                 if not target_exe:
                     target_exe = app_entry.executable_path or ""
                 break
@@ -1415,6 +1415,9 @@ class FirewallWindow(QWidget):
             details.append(f"disconnected {killed} open connection(s)")
         if timer_note:
             details.append(timer_note.lstrip(", "))
+        warning_note = getattr(verified_app, "last_error", None)
+        if warning_note:
+            details.append(str(warning_note))
         suffix = f" ({', '.join(details)})" if details else ""
         action_word = {
             "allow": "Allowed",
@@ -1459,7 +1462,13 @@ class FirewallWindow(QWidget):
             self._throttle_worker,
             self._quick_profile_worker,
         ):
-            if worker is not None and worker.isRunning():
+            if worker is None:
+                continue
+            try:
+                worker.completed.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            if worker.isRunning():
                 worker.wait(2500)
         self.closed.emit()
         event.accept()

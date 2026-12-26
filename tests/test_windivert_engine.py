@@ -698,6 +698,77 @@ class TestHelpers(unittest.TestCase):
             leftovers = [f for f in os.listdir(td) if f.startswith(".wd_status_")]
             self.assertEqual(leftovers, [])
 
+    def test_default_divert_factory_handles_inplace_open_and_filter_fallback(self):
+        from unittest.mock import patch
+
+        opened_filters = []
+
+        class _FakeWinDivert:
+            def __init__(self, filt):
+                self.filt = filt
+                self.opened = False
+                self.closed = False
+                self.params = []
+
+            def open(self):
+                opened_filters.append(self.filt)
+                if "not loopback" in self.filt:
+                    raise RuntimeError("unsupported filter syntax")
+                self.opened = True
+                return None  # standard pydivert open() mutates in place and returns None
+
+            def set_param(self, param, value):
+                self.params.append((param, value))
+
+            def close(self):
+                self.closed = True
+
+        fake_pydivert = SimpleNamespace(
+            WinDivert=_FakeWinDivert,
+            Param=SimpleNamespace(QUEUE_LEN=1, QUEUE_TIME=2, QUEUE_SIZE=3),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            engine = WindivertEngine(
+                store=_FakeStore({}),
+                status_path=os.path.join(td, "status.json"),
+                stop_path=os.path.join(td, "stop.flag"),
+                divert_factory=lambda: _FakeDivert(),
+                sleep_fn=lambda _s: None,
+            )
+            with patch.dict(sys.modules, {"pydivert": fake_pydivert}):
+                handle = engine._default_divert_factory()
+            self.assertIsInstance(handle, _FakeWinDivert)
+            self.assertTrue(handle.opened)
+            self.assertEqual(opened_filters, ["not loopback and (tcp or udp)", "tcp or udp"])
+            self.assertEqual(len(handle.params), 3)
+
+    def test_run_falls_back_when_recv_rejects_timeout_kwarg(self):
+        with tempfile.TemporaryDirectory() as td:
+            pol = _make_policy()
+            calls = []
+
+            class _NoTimeoutDivert(_FakeDivert):
+                def recv(self, *args, **kwargs):
+                    calls.append(kwargs)
+                    if "timeout" in kwargs:
+                        raise TypeError("recv() got an unexpected keyword argument 'timeout'")
+                    # Request stop after the fallback recv succeeds
+                    with open(engine.stop_path, "w", encoding="utf-8") as f:
+                        f.write("stop")
+                    return None
+
+            engine = WindivertEngine(
+                store=_FakeStore({canonical_identity_key(pol.executable_path): pol}),
+                status_path=os.path.join(td, "status.json"),
+                stop_path=os.path.join(td, "stop.flag"),
+                divert_factory=lambda: _NoTimeoutDivert(),
+                monotonic_fn=lambda: 50.0,
+                sleep_fn=lambda _s: None,
+            )
+            rc = engine.run()
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [{"timeout": 0.5}, {}])
+
 
 if __name__ == "__main__":
     unittest.main()
