@@ -28,7 +28,9 @@ class TestApplicationLifecycle(unittest.TestCase):
             settings.close_to_tray = False
             tracker = DataUsageTracker(db_path=db)
 
-            with patch("speedview.controllers.network_controller.socket.create_connection", side_effect=OSError("offline")):
+            with patch("speedview.controllers.network_controller.socket.create_connection", side_effect=OSError("offline")), \
+                 patch("speedview.controllers.network_controller.NetworkController.check_connection_status"), \
+                 patch("speedview.ui.main_window.QSystemTrayIcon.isSystemTrayAvailable", return_value=False):
                 mw = MainWindow(settings=settings, data_usage_tracker=tracker)
                 mw.show()
                 if mw.tray is not None and hasattr(mw.tray, "cleanup"):
@@ -61,7 +63,9 @@ class TestApplicationLifecycle(unittest.TestCase):
             settings = Settings(config_file=os.path.join(tmpdir, "c.json"), auto_load=False)
             settings.close_to_tray = True
             tracker = DataUsageTracker(db_path=os.path.join(tmpdir, "u.db"))
-            with patch("speedview.controllers.network_controller.socket.create_connection", side_effect=OSError("offline")):
+            with patch("speedview.controllers.network_controller.socket.create_connection", side_effect=OSError("offline")), \
+                 patch("speedview.controllers.network_controller.NetworkController.check_connection_status"), \
+                 patch("speedview.ui.main_window.QSystemTrayIcon.isSystemTrayAvailable", return_value=False):
                 mw = MainWindow(settings=settings, data_usage_tracker=tracker)
                 if mw.tray is not None:
                     if hasattr(mw.tray, "cleanup"):
